@@ -19,6 +19,10 @@
 #define KSZ8863_I2C_LOCK_TIMEOUT_MS (KSZ8863_I2C_TIMEOUT_MS + 50)
 #define KSZ8863_SPI_LOCK_TIMEOUT_MS 500
 
+// Global flag to bypass I2C operations during OTA
+// Prevents crashes when flash writes interfere with I2C ISR
+static volatile bool g_ota_in_progress = false;
+
 typedef struct {
     ksz8863_intf_mode_t mode;
     SemaphoreHandle_t bus_lock;
@@ -47,12 +51,18 @@ static inline bool bus_unlock(void)
 static esp_err_t ksz8863_i2c_write(uint8_t reg_addr, uint8_t *data, size_t len)
 {
     esp_err_t ret = ESP_OK;
+    // CRITICAL: Bypass I2C during OTA to prevent crashes
+    // Flash writes corrupt I2C peripheral state/ISR buffers
+    if (g_ota_in_progress) {
+        ESP_LOGW(TAG, "OTA in progress - skipping I2C write to register 0x%02X (%zu bytes)", reg_addr, len);
+        return ESP_OK;  // Silently succeed - link monitoring not critical during OTA
+    }
     uint8_t *reg_addr_and_data = malloc(len + 1);
     // Create a packet containing the register and data to be transmitted
     reg_addr_and_data[0] = reg_addr;
     memcpy(reg_addr_and_data + 1, data, len);
     // When performing a soft reset, the KSZ8863 doesn't produce an ACK.
-    if unlikely(reg_addr == KSZ8863_RESET_ADDR) {
+    if (reg_addr == KSZ8863_RESET_ADDR) {
         i2c_operation_job_t i2c_tx_no_ack_check_ops[3] = {
             {.command = I2C_MASTER_CMD_START },
             {.command = I2C_MASTER_CMD_WRITE, .write = {.ack_check = false, .data = reg_addr_and_data, .total_bytes = len + 1}},
@@ -70,6 +80,13 @@ err:
 static esp_err_t ksz8863_i2c_read(uint8_t reg_addr, uint8_t *data, size_t len)
 {
     esp_err_t ret = ESP_OK;
+    // CRITICAL: Bypass I2C during OTA to prevent crashes
+    // Flash writes corrupt I2C peripheral state/ISR buffers
+    if (g_ota_in_progress) {
+        ESP_LOGW(TAG, "OTA in progress - skipping I2C read from register 0x%02X (%zu bytes), returning dummy data", reg_addr, len);
+        memset(data, 0xFF, len);  // Return dummy data (all bits high = link up)
+        return ESP_OK;  // Silently succeed - link monitoring not critical during OTA
+    }
     ESP_GOTO_ON_ERROR(i2c_master_transmit_receive(s_ksz8863_ctrl_intf->i2c_handle, &reg_addr, 1, data, len, KSZ8863_I2C_TIMEOUT_MS), err, TAG, "Error during i2c read operation");
 err:
     return ret;
@@ -308,4 +325,12 @@ esp_err_t ksz8863_ctrl_intf_deinit(void)
         s_ksz8863_ctrl_intf = NULL;
     }
     return ESP_OK;
+}
+
+void ksz8863_set_ota_mode(bool in_progress)
+{
+    g_ota_in_progress = in_progress;
+    ESP_LOGW(TAG, "OTA mode %s - I2C operations %s to prevent ISR crashes during flash writes",
+             in_progress ? "ENABLED" : "DISABLED",
+             in_progress ? "BYPASSED" : "RESTORED");
 }
