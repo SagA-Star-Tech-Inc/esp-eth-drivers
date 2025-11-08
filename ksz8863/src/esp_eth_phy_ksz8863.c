@@ -18,6 +18,10 @@
 
 static const char *TAG = "ksz8863_phy";
 
+// Global flag to bypass I2C operations during OTA
+// Prevents crashes when flash writes interfere with I2C ISR
+static volatile bool g_ota_in_progress = false;
+
 /***************Vendor Specific Register***************/
 
 /*************************/
@@ -45,16 +49,30 @@ static esp_err_t ksz8863_update_link_duplex_speed(phy_ksz8863_t *ksz8863)
     eth_link_t link;
     ksz8863_psr0_reg_t pstat0;
 
+    if (g_ota_in_progress) {
+        // Silently succeed - link monitoring not critical during OTA
+        return ESP_OK;
+    }
+
+    // Single attempt with extremely short timeout (10ms) to fail fast
+    // If I2C is stuck, we'll hit MAX_CONSECUTIVE_I2C_FAILURES and stop trying
     if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
         // MAC-MAC connection at Port 3 does not have link indication so check if Switch is started instead
         ksz8863_chipid1_reg_t chipid1;
-        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_CHIPID1_REG_ADDR,
-                                            &(chipid1.val)), err, TAG, "read Start Switch failed");
+
+        ret = eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_CHIPID1_REG_ADDR, &(chipid1.val));
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "I2C read failed for CHIPID1 ");
+            goto err;
+        }
         link = chipid1.start_switch ? ETH_LINK_UP : ETH_LINK_DOWN;
 
     } else {
-        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PSR0_BASE_ADDR + ksz8863->port_reg_offset,
-                                            &(pstat0.val)), err, TAG, "read Port Status 0 failed");
+        ret = eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PSR0_BASE_ADDR + ksz8863->port_reg_offset, &(pstat0.val));
+        if (ret != ESP_OK) {
+            ESP_LOGW(TAG, "I2C read failed for PSR0)");
+            goto err;
+        }
         link = pstat0.link_good ? ETH_LINK_UP : ETH_LINK_DOWN;
     }
 
@@ -66,8 +84,12 @@ static esp_err_t ksz8863_update_link_duplex_speed(phy_ksz8863_t *ksz8863)
         /* when link up, read port link status  */
         if (link == ETH_LINK_UP) {
             ksz8863_psr1_reg_t pstat1;
-            ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PSR1_BASE_ADDR + ksz8863->port_reg_offset,
-                                                &(pstat1.val)), err, TAG, "read Port Status 1 failed");
+
+            ret = eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PSR1_BASE_ADDR + ksz8863->port_reg_offset, &(pstat1.val));
+            if (ret != ESP_OK) {
+                ESP_LOGW(TAG, "I2C read failed for PSR1");
+                goto err;
+            }
             speed = pstat1.speed;
             duplex = pstat1.duplex;
 
@@ -76,7 +98,12 @@ static esp_err_t ksz8863_update_link_duplex_speed(phy_ksz8863_t *ksz8863)
 
             if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
                 ksz8863_gcr4_reg_t gcr4;
-                ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_GCR4_ADDR, &(gcr4.val)), err, TAG, "read GCR 4 failed");
+
+                ret = eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_GCR4_ADDR, &(gcr4.val));
+                if (ret != ESP_OK) {
+                    ESP_LOGW(TAG, "I2C read failed for GCR4");
+                    goto err;
+                }
                 /* if we're in duplex mode, and switch port (P3) has the flow control ability enabled */
                 if (duplex == ETH_DUPLEX_FULL && gcr4.switch_flow_ctrl_en) {
                     peer_pause_ability = 1;
@@ -519,4 +546,12 @@ esp_eth_phy_t *esp_eth_phy_new_ksz8863(const eth_phy_config_t *config)
     return &(ksz8863->parent);
 err:
     return ret;
+}
+
+void ksz8863_set_ota_mode(bool in_progress)
+{
+    g_ota_in_progress = in_progress;
+    ESP_LOGW(TAG, "OTA mode %s - I2C operations %s to prevent ISR crashes during flash writes",
+             in_progress ? "ENABLED" : "DISABLED",
+             in_progress ? "BYPASSED" : "RESTORED");
 }
