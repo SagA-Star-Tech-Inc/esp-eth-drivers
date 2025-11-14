@@ -1,0 +1,350 @@
+/*
+  * SPDX-FileCopyrightText: 2019-2022 Espressif Systems (Shanghai) CO LTD
+  *
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ #include <string.h>
+ #include <stdlib.h>
++#include <stdatomic.h> // For atomic_bool
+ #include "esp_log.h"
+ #include "esp_check.h"
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
++#include "freertos/semphr.h" // For SemaphoreHandle_t
++#include "esp_event.h" // For esp_event_post
+ #include "driver/gpio.h"
+ #include "esp_rom_gpio.h"
+ #include "esp_rom_sys.h"
+
+ #include "esp_eth_phy_ksz8863.h"
+ #include "ksz8863.h"
+
+ static const char *TAG = "ksz8863_phy";
+ /***************Vendor Specific Register***************/
+
+
+ /*************************/
+
+ typedef enum {
+     KSZ8863_MAC_MAC_MODE,
+     KSZ8863_PORT_PHY_MODE
+ } ksz8863_driver_mode_t;
+
+ typedef struct {
+     esp_eth_phy_t parent;
+     esp_eth_mediator_t *eth;
+     int addr;
+     uint32_t reset_timeout_ms;
+     uint32_t autonego_timeout_ms;
+-    eth_link_t link_status;
++    atomic_bool link_status; // Use atomic for thread safety
+     ksz8863_driver_mode_t driver_mode;
+     uint8_t port_reg_offset;
++    // --- Added for async link check ---
++    TaskHandle_t link_check_task_hdl;
++    SemaphoreHandle_t link_check_trigger_sem;
++    // --- End Added ---
+ } phy_ksz8863_t;
+
+
+-static esp_err_t ksz8863_update_link_duplex_speed(phy_ksz8863_t *ksz8863)
++// --- Added: Task function for blocking link check ---
++static esp_err_t ksz8863_update_link_status_blocking(phy_ksz8863_t *ksz8863, bool *p_link_status_changed);
++
++static void ksz8863_link_check_task(void *pvParameters)
+ {
++    phy_ksz8863_t *ksz8863 = (phy_ksz8863_t *)pvParameters;
++    esp_eth_mediator_t *eth = ksz8863->eth;
++    bool link_status_changed = false;
++
++    while (1) {
++        // Wait for the trigger semaphore
++        if (xSemaphoreTake(ksz8863->link_check_trigger_sem, portMAX_DELAY) == pdTRUE) {
++            link_status_changed = false;
++            esp_err_t ret = ksz8863_update_link_status_blocking(ksz8863, &link_status_changed);
++
++            if (ret != ESP_OK) {
++                ESP_LOGE(TAG, "Failed to update link status via I2C");
++                // Optionally handle error, maybe retry or force link down after retries
++                continue;
++            }
++
++            // If link status changed, post the event
++            if (link_status_changed) {
++                eth_link_t current_link = atomic_load(&ksz8863->link_status) ? ETH_LINK_UP : ETH_LINK_DOWN;
++                esp_err_t post_ret = eth->on_state_changed(eth, ETH_STATE_LINK, (void *)current_link);
++                if (post_ret != ESP_OK) {
++                     ESP_LOGE(TAG, "Failed to post link state change event: %s", esp_err_to_name(post_ret));
++                }
++            }
++        }
++    }
++}
++// --- End Added ---
++
++// --- Renamed original ksz8863_update_link_duplex_speed ---
++// This function now performs the blocking I2C reads and updates state,
++// but posts events only via the return parameter.
++static esp_err_t ksz8863_update_link_status_blocking(phy_ksz8863_t *ksz8863, bool *p_link_status_changed)
++{
+     esp_err_t ret = ESP_OK;
+     esp_eth_mediator_t *eth = ksz8863->eth;
+     eth_link_t link;
+     ksz8863_psr0_reg_t pstat0;
++    bool previous_link_status = atomic_load(&ksz8863->link_status);
+
+     if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
+         // MAC-MAC connection at Port 3 does not have link indication so check if Switch is started instead
+         ksz8863_chipid1_reg_t chipid1;
+         ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_CHIPID1_REG_ADDR,
+                                             &(chipid1.val)), err, TAG, "read Start Switch failed");
+         link = chipid1.start_switch ? ETH_LINK_UP : ETH_LINK_DOWN;
+
+     } else {
+         ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PSR0_BASE_ADDR + ksz8863->port_reg_offset,
+                                             &(pstat0.val)), err, TAG, "read Port Status 0 failed");
+         link = pstat0.link_good ? ETH_LINK_UP : ETH_LINK_DOWN;
+     }
+
+     /* check if link status changed */
+-    if (ksz8863->link_status != link) {
++    if (previous_link_status != (bool)link) {
+         eth_speed_t speed = ETH_SPEED_10M;
+         eth_duplex_t duplex = ETH_DUPLEX_HALF;
+         uint32_t peer_pause_ability = false;
+         /* when link up, read port link status  */
+         if (link == ETH_LINK_UP) {
+             ksz8863_psr1_reg_t pstat1;
+             ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PSR1_BASE_ADDR + ksz8863->port_reg_offset,
+                                                 &(pstat1.val)), err, TAG, "read Port Status 1 failed");
+             speed = pstat1.speed;
+             duplex = pstat1.duplex;
+
+             ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_SPEED, (void *)speed), err, TAG, "change speed failed");
+             ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_DUPLEX, (void *)duplex), err, TAG, "change duplex failed");
+
+             if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
+                 ksz8863_gcr4_reg_t gcr4;
+                 ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_GCR4_ADDR, &(gcr4.val)), err, TAG, "read GCR 4 failed");
+                 /* if we're in duplex mode, and switch port (P3) has the flow control ability enabled */
+                 if (duplex == ETH_DUPLEX_FULL && gcr4.switch_flow_ctrl_en) {
+                     peer_pause_ability = 1;
+                 } else {
+                     peer_pause_ability = 0;
+                 }
+             } else {
+                 /* if we're in duplex mode, and peer has the flow control ability */
+                 if (duplex == ETH_DUPLEX_FULL && pstat0.partner_flow_control) {
+                     peer_pause_ability = 1;
+                 } else {
+                     peer_pause_ability = 0;
+                 }
+             }
+             ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_PAUSE, (void *)peer_pause_ability), err, TAG, "change pause ability failed");
+         }
+-        ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_LINK, (void *)link), err, TAG, "change link failed");
+-        ksz8863->link_status = link;
++        // Update shared status variable
++        atomic_store(&ksz8863->link_status, (bool)link);
++        // Signal caller that status changed
++        *p_link_status_changed = true;
+     }
+     return ESP_OK;
+ err:
+     return ret;
+ }
+
+ static esp_err_t ksz8863_set_mediator(esp_eth_phy_t *phy, esp_eth_mediator_t *eth)
+ {
+     esp_err_t ret = ESP_OK;
+     ESP_GOTO_ON_FALSE(eth, ESP_ERR_INVALID_ARG, err, TAG, "can't set mediator to null");
+     phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+     ksz8863->eth = eth;
+     return ESP_OK;
+ err:
+     return ret;
+ }
+
++// --- Modified: Now non-blocking, triggers task, returns cached status ---
+ static esp_err_t ksz8863_get_link(esp_eth_phy_t *phy)
+ {
+     esp_err_t ret = ESP_OK;
+     phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+-    /* Update information about link, speed, duplex */
+-    ESP_GOTO_ON_ERROR(ksz8863_update_link_duplex_speed(ksz8863), err, TAG, "update link duplex speed failed");
++    // esp_eth_mediator_t *eth = ksz8863->eth; // Not needed directly here anymore
++
++    // --- Trigger the background task to perform the check ---
++    if (ksz8863->link_check_trigger_sem != NULL) {
++        if (xPortInIsrContext()) {
++             BaseType_t xHigherPriorityTaskWoken = pdFALSE;
++             xSemaphoreGiveFromISR(ksz8863->link_check_trigger_sem, &xHigherPriorityTaskWoken);
++             if (xHigherPriorityTaskWoken == pdTRUE) {
++                 portYIELD_FROM_ISR(); // Context switch if needed
++             }
++        } else {
++            xSemaphoreGive(ksz8863->link_check_trigger_sem);
++        }
++    } else {
++        ESP_LOGE(TAG, "Link check trigger semaphore is NULL!");
++        // Consider returning an error or logging more severely
++    }
++
++    // --- Return last known status immediately ---
++    // The eth->on_state_changed call is now done by the ksz8863_link_check_task
++    // We don't need to call it here. The upper layer relies on the event.
++
++    // Optional: Update phy->link_status directly for immediate (but potentially stale) reads
++    // phy->link_status = atomic_load(&ksz8863->link_status) ? ETH_LINK_UP : ETH_LINK_DOWN;
++
+     return ESP_OK;
+-err:
+-    return ret;
+-}
++//err: // Keep err label if other GOTOs are added later
++//    return ret;
++}
++// --- End Modified ---
+
+ static esp_err_t ksz8863_set_link(esp_eth_phy_t *phy, eth_link_t link)
+ {
+     esp_err_t ret = ESP_OK;
+     phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+     esp_eth_mediator_t *eth = ksz8863->eth;
+-    if (ksz8863->link_status != link) {
+-        ksz8863->link_status = link;
++    bool current_link_bool = atomic_load(&ksz8863->link_status);
++    if (current_link_bool != (bool)link) {
++        atomic_store(&ksz8863->link_status, (bool)link);
+         // link status changed, inmiedately report to upper layers
+-        ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_LINK, (void *)ksz8863->link_status), err, TAG, "change link failed");
++        ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_LINK, (void *)link), err, TAG, "change link failed");
+     }
+ err:
+     return ret;
+ }
+
+ static esp_err_t ksz8863_reset_sw(esp_eth_phy_t *phy)
+ {
+     // reset needs to be performed externally since multiple instances of PHY driver exist and so they could reset the chip multiple times
+     return ESP_ERR_NOT_SUPPORTED;
+ }
+
+ static esp_err_t ksz8863_reset_hw(esp_eth_phy_t *phy)
+ {
+     // reset needs to be performed externally since multiple instances of PHY driver exist and so they could reset the chip multiple times
+     return ESP_ERR_NOT_SUPPORTED;
+ }
+
+ /**
+@@ -107,7 +170,7 @@
+         case ESP_ETH_PHY_AUTONEGO_RESTART:
+             ESP_GOTO_ON_FALSE(pcr12.en_auto_nego, ESP_ERR_INVALID_STATE, err, TAG, "auto negotiation is disabled");
+             /* in case any link status has changed, let's assume we're in link down status */
+-            ksz8863->link_status = ETH_LINK_DOWN;
++            atomic_store(&ksz8863->link_status, false); // Link down
+             pcr13.restart_auto_nego = 1; /* Restart Auto Negotiation */
+
+             ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, ksz8863->addr, KSZ8863_PCR13_BASE_ADDR + ksz8863->port_reg_offset,
+@@ -124,7 +187,7 @@
+                     break;
+                 }
+             }
+-            if ((to >= ksz8863->autonego_timeout_ms / 100) && (ksz8863->link_status == ETH_LINK_UP)) {
++            if ((to >= ksz8863->autonego_timeout_ms / 100) && atomic_load(&ksz8863->link_status)) { // Check atomic bool
+                 ESP_LOGW(TAG, "auto negotiation timeout");
+             }
+             break;
+@@ -218,7 +281,7 @@
+ {
+     phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+     free(ksz8863);
+     return ESP_OK;
+ }
+
+ static esp_err_t ksz8863_advertise_pause_ability(esp_eth_phy_t *phy, uint32_t ability)
+ {
+     esp_err_t ret = ESP_OK;
+@@ -282,10 +345,10 @@
+ {
+     esp_err_t ret = ESP_OK;
+     phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+     esp_eth_mediator_t *eth = ksz8863->eth;
+-    if (ksz8863->link_status == ETH_LINK_UP) {
++    if (atomic_load(&ksz8863->link_status)) { // Check atomic bool
+         /* Since the link is going to be reconfigured, consider it down for a while */
+-        ksz8863->link_status = ETH_LINK_DOWN;
++        atomic_store(&ksz8863->link_status, false); // Link down
+         /* Indicate to upper stream apps the link is cosidered down */
+-        ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_LINK, (void *)ksz8863->link_status), err, TAG, "change link failed");
++        ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_LINK, (void *)ETH_LINK_DOWN), err, TAG, "change link failed");
+     }
+     /* Set speed */
+     if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
+@@ -318,10 +381,10 @@
+     phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+     esp_eth_mediator_t *eth = ksz8863->eth;
+
+-    if (ksz8863->link_status == ETH_LINK_UP) {
++    if (atomic_load(&ksz8863->link_status)) { // Check atomic bool
+         /* Since the link is going to be reconfigured, consider it down for a while */
+-        ksz8863->link_status = ETH_LINK_DOWN;
++        atomic_store(&ksz8863->link_status, false); // Link down
+         /* Indicate to upper stream apps the link is cosidered down */
+-        ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_LINK, (void *)ksz8863->link_status), err, TAG, "change link failed");
++        ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_LINK, (void *)ETH_LINK_DOWN), err, TAG, "change link failed");
+     }
+     /* Set duplex mode */
+     if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
+@@ -355,6 +418,17 @@
+     ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_CHIPID1_REG_ADDR, &(id1.val)), err, TAG, "read ID1 failed");
+     ESP_GOTO_ON_FALSE(id0.family_id == 0x88 && id1.chip_id == 0x03, ESP_FAIL, err, TAG, "wrong chip ID");
+
++    // --- Added: Initialize and start the link check task ---
++    ksz8863->link_check_trigger_sem = xSemaphoreCreateBinary();
++    ESP_GOTO_ON_FALSE(ksz8863->link_check_trigger_sem, ESP_ERR_NO_MEM, err_sem, TAG, "Failed to create link check semaphore");
++
++    BaseType_t task_created = xTaskCreate(ksz8863_link_check_task, "ksz_link",
++                                          3072, // Adjust stack size if needed
++                                          ksz8863, // Pass PHY instance to task
++                                          5,       // Adjust priority if needed (lower than esp_timer)
++                                          &ksz8863->link_check_task_hdl);
++    ESP_GOTO_ON_FALSE(task_created == pdPASS, ESP_FAIL, err_task, TAG, "Failed to create link check task");
++    // --- End Added ---
+     return ESP_OK;
+ err:
+     return ret;
++err_task: // Cleanup if task creation fails
++    vSemaphoreDelete(ksz8863->link_check_trigger_sem);
++    ksz8863->link_check_trigger_sem = NULL;
++err_sem: // Cleanup if semaphore creation fails (or fall through from task fail)
++    return ret;
++// --- End Added ---
+ }
+
+ static esp_err_t ksz8863_deinit(esp_eth_phy_t *phy)
+ {
++    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
++    // --- Added: Cleanup task and semaphore ---
++    if (ksz8863->link_check_task_hdl) {
++        vTaskDelete(ksz8863->link_check_task_hdl);
++        ksz8863->link_check_task_hdl = NULL;
++    }
++    if (ksz8863->link_check_trigger_sem) {
++        vSemaphoreDelete(ksz8863->link_check_trigger_sem);
++        ksz8863->link_check_trigger_sem = NULL;
++    }
++    // --- End Added ---
++
+     /* Power off Ethernet PHY */
+     ESP_GOTO_ON_ERROR(ksz8863_pwrctl(phy, false), err, TAG, "power control failed");
+     return ESP_OK;
+@@ -370,7 +494,7 @@
+     ESP_GOTO_ON_FALSE(ksz8863, NULL, err, TAG, "calloc ksz8863 failed");
+     ksz8863->addr = config->phy_addr;
+     ksz8863->reset_timeout_ms = config->reset_timeout_ms;
+-    ksz8863->link_status = ETH_LINK_DOWN;
++    atomic_init(&ksz8863->link_status, false); // Initialize atomic bool
+     ksz8863->autonego_timeout_ms = config->autonego_timeout_ms;
+     if (config->phy_addr == -1) { // TODO: this is kind of hacky, consider different approach
+         ksz8863->driver_mode = KSZ8863_MAC_MAC_MODE;

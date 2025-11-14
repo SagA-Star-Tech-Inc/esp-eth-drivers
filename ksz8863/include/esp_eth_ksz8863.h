@@ -27,7 +27,7 @@ extern "C" {
     {                                               \
         .mac = emac,                                \
         .phy = ephy,                                \
-        .check_link_period_ms = 8000,               \
+        .check_link_period_ms = 2000,               \
         .stack_input = NULL,                        \
         .on_lowlevel_init_done = NULL,              \
         .on_lowlevel_deinit_done = NULL,            \

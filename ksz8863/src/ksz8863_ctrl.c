@@ -15,7 +15,12 @@
 #include "ksz8863_ctrl_internal.h"
 #include "ksz8863.h" // registers
 
-#define KSZ8863_I2C_TIMEOUT_MS 500
+// Timeout for 5kHz I2C operations
+// At 5kHz, a single byte read takes ~8ms (200μs per bit × ~40 bits for full transaction)
+// 200ms provides large margin to prevent bus recovery from triggering
+// Since I2C now runs in dedicated task context (not timer callback), long timeouts are safe
+// CRITICAL: Must be long enough to NEVER timeout, otherwise bus recovery triggers → ISR deadlock
+#define KSZ8863_I2C_TIMEOUT_MS 200
 #define KSZ8863_I2C_LOCK_TIMEOUT_MS (KSZ8863_I2C_TIMEOUT_MS + 50)
 #define KSZ8863_SPI_LOCK_TIMEOUT_MS 500
 

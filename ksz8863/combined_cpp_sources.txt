@@ -1,0 +1,4083 @@
+# C++ Source Files Concatenation
+# Generated on: 2025-04-23 12:15:10
+# Total files: 15
+
+
+================================================================================
+FILE: examples/simple_switch/main/simple_switch_main.c
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ */
+
+#include <stdio.h>
+#include <string.h>
+#include <inttypes.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_netif.h"
+#include "esp_eth.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "driver/gpio.h"
+#include "sdkconfig.h"
+#include "esp_check.h"
+
+#include "driver/gpio.h"
+#include "esp_rom_gpio.h"
+#include "esp_rom_sys.h"
+
+// needed for L2 TAP VFS
+#include <stdio.h>
+#include <unistd.h> // read/write
+#include <sys/fcntl.h>
+#include <sys/ioctl.h>
+#include "esp_vfs_l2tap.h"
+#include "lwip/prot/ethernet.h" // Ethernet headers
+#include "errno.h"
+#include "arpa/inet.h" // for ntohs, etc.
+
+#include "esp_eth_ksz8863.h"
+
+typedef struct {
+    struct eth_hdr header;
+    union {
+        int cnt;
+        char str[44];
+    };
+} test_vfs_eth_tap_msg_t;
+
+static const char *TAG = "simple_switch_example";
+static SemaphoreHandle_t init_done;
+
+static void print_dyn_mac(void *pvParameters)
+{
+    esp_eth_handle_t port_eth_handle = (esp_eth_handle_t) pvParameters;
+    ksz8863_dyn_mac_table_t dyn_mac_tbls[5];
+    ksz8863_mac_tbl_info_t get_tbl_info = {
+        .start_entry = 0,  // read from the first entry
+        .etries_num = 5,   // read 5 entries
+        .dyn_tbls = dyn_mac_tbls,
+    };
+
+    xSemaphoreGive(init_done);
+
+    while (1) {
+        esp_eth_ioctl(port_eth_handle, KSZ8863_ETH_CMD_G_MAC_DYN_TBL, &get_tbl_info);
+        ESP_LOGI(TAG, "Dynamic MAC Table content:");
+        ESP_LOGI(TAG, "valid entries %" PRIu16, dyn_mac_tbls[0].val_entries + 1);
+        for (int i = 0; i < (dyn_mac_tbls[0].val_entries + 1) && i < 5; i++) {
+            ESP_LOGI(TAG, "port %" PRIu8, dyn_mac_tbls[i].src_port + 1);
+            ESP_LOG_BUFFER_HEX(TAG, dyn_mac_tbls[i].mac_addr, 6);
+        }
+        printf("\n");
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+
+static void transmit_l2test_msg(void *pvParameters)
+{
+    while (1) {
+        // ret = write(eth_tap_fd, &test_msg, sizeof(test_msg));
+        // if (ret == -1) {
+        //     ESP_LOGE(TAG, "L2 TAP write error, errno: %i\n", errno);
+        // }
+
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+    vTaskDelete(NULL);
+}
+
+/** Event handler for Ethernet events */
+static void eth_event_handler(void *arg, esp_event_base_t event_base,
+                              int32_t event_id, void *event_data)
+{
+    uint8_t mac_addr[6] = {0};
+    int32_t port_num;
+    esp_err_t ret;
+    /* we can get the ethernet driver handle from event data */
+    esp_eth_handle_t eth_handle = *(esp_eth_handle_t *)event_data;
+    /* we should not try to use KSZ8863-specific ioctl commands with the general host handle, only with port handles */
+    esp_eth_handle_t host_eth_handle = *(esp_eth_handle_t *)arg;
+
+    switch (event_id) {
+    case ETHERNET_EVENT_CONNECTED:
+        esp_eth_ioctl(eth_handle, ETH_CMD_G_MAC_ADDR, mac_addr);
+        ret = eth_handle != host_eth_handle ? esp_eth_ioctl(eth_handle, KSZ8863_ETH_CMD_G_PORT_NUM, &port_num) : ESP_FAIL;
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "Ethernet Link Up Port %" PRIi32, port_num + 1);
+        } else {
+            ESP_LOGI(TAG, "Ethernet Link Up");
+        }
+        ESP_LOGI(TAG, "Ethernet HW Addr %02x:%02x:%02x:%02x:%02x:%02x",
+                 mac_addr[0], mac_addr[1], mac_addr[2], mac_addr[3], mac_addr[4], mac_addr[5]);
+        break;
+    case ETHERNET_EVENT_DISCONNECTED:
+        ret = eth_handle != host_eth_handle ? esp_eth_ioctl(eth_handle, KSZ8863_ETH_CMD_G_PORT_NUM, &port_num) : ESP_FAIL;
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "Ethernet Link Down Port %" PRIi32, port_num + 1);
+        } else {
+            ESP_LOGI(TAG, "Ethernet Link Down");
+        }
+        break;
+    case ETHERNET_EVENT_START:
+        ESP_LOGI(TAG, "Ethernet Started");
+        break;
+    case ETHERNET_EVENT_STOP:
+        ESP_LOGI(TAG, "Ethernet Stopped");
+        break;
+    default:
+        break;
+    }
+}
+
+/** Event handler for IP_EVENT_ETH_GOT_IP */
+static void got_ip_event_handler(void *arg, esp_event_base_t event_base,
+                                 int32_t event_id, void *event_data)
+{
+    ip_event_got_ip_t *event = (ip_event_got_ip_t *) event_data;
+    const esp_netif_ip_info_t *ip_info = &event->ip_info;
+
+    ESP_LOGI(TAG, "Ethernet Got IP Address");
+    ESP_LOGI(TAG, "~~~~~~~~~~~");
+    ESP_LOGI(TAG, "ETHIP:" IPSTR, IP2STR(&ip_info->ip));
+    ESP_LOGI(TAG, "ETHMASK:" IPSTR, IP2STR(&ip_info->netmask));
+    ESP_LOGI(TAG, "ETHGW:" IPSTR, IP2STR(&ip_info->gw));
+    ESP_LOGI(TAG, "~~~~~~~~~~~");
+}
+
+// board specific initialization routine, user to update per specific needs
+esp_err_t ksz8863_board_specific_init(esp_eth_handle_t eth_handle)
+{
+    esp_err_t ret = ESP_OK;
+
+#if CONFIG_EXAMPLE_CTRL_I2C
+    // initialize I2C interface
+    i2c_master_bus_config_t i2c_mst_config = {
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .i2c_port = CONFIG_EXAMPLE_I2C_MASTER_PORT,
+        .scl_io_num = CONFIG_EXAMPLE_I2C_SCL_GPIO,
+        .sda_io_num = CONFIG_EXAMPLE_I2C_SDA_GPIO,
+        .glitch_ignore_cnt = 7,
+    };
+    i2c_master_bus_handle_t bus_handle;
+    ESP_GOTO_ON_ERROR(i2c_new_master_bus(&i2c_mst_config, &bus_handle), err, TAG, "I2C initialization failed");
+    ksz8863_ctrl_i2c_config_t i2c_dev_config = {
+        .bus_handle = bus_handle,
+        .dev_addr = KSZ8863_I2C_DEV_ADDR,
+        .i2c_port = CONFIG_EXAMPLE_I2C_MASTER_PORT,
+        .scl_speed_hz = CONFIG_EXAMPLE_I2C_CLOCK_KHZ * 1000
+    };
+    ksz8863_ctrl_intf_config_t ctrl_intf_cfg = {
+        .host_mode = KSZ8863_I2C_MODE,
+        .i2c_dev_config = &i2c_dev_config,
+    };
+#elif CONFIG_EXAMPLE_CTRL_SPI
+    spi_bus_config_t buscfg = {
+        .miso_io_num = CONFIG_EXAMPLE_ETH_SPI_MISO_GPIO,
+        .mosi_io_num = CONFIG_EXAMPLE_ETH_SPI_MOSI_GPIO,
+        .sclk_io_num = CONFIG_EXAMPLE_ETH_SPI_SCLK_GPIO,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+    };
+    ESP_ERROR_CHECK(spi_bus_initialize(CONFIG_EXAMPLE_ETH_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO));
+
+    ksz8863_ctrl_spi_config_t spi_dev_config = {
+        .host_id = CONFIG_EXAMPLE_ETH_SPI_HOST,
+        .clock_speed_hz = CONFIG_EXAMPLE_ETH_SPI_CLOCK_MHZ * 1000 * 1000,
+        .spics_io_num = CONFIG_EXAMPLE_ETH_SPI_CS_GPIO,
+    };
+    ksz8863_ctrl_intf_config_t ctrl_intf_cfg = {
+        .host_mode = KSZ8863_SPI_MODE,
+        .spi_dev_config = &spi_dev_config,
+    };
+#endif
+    ESP_GOTO_ON_ERROR(ksz8863_ctrl_intf_init(&ctrl_intf_cfg), err, TAG, "KSZ8863 control interface initialization failed");
+
+#ifdef CONFIG_EXAMPLE_EXTERNAL_CLK_EN
+    // Enable KSZ's external CLK
+    esp_rom_gpio_pad_select_gpio(CONFIG_EXAMPLE_EXTERNAL_CLK_EN_GPIO);
+    gpio_set_direction(CONFIG_EXAMPLE_EXTERNAL_CLK_EN_GPIO, GPIO_MODE_OUTPUT);
+    gpio_set_level(CONFIG_EXAMPLE_EXTERNAL_CLK_EN_GPIO, 1);
+#endif
+
+    ESP_GOTO_ON_ERROR(ksz8863_hw_reset(CONFIG_EXAMPLE_KSZ8863_RST_GPIO), err, TAG, "hardware reset failed");
+    // it does not make much sense to execute SW reset right after HW reset but it is present here for demonstration purposes
+    ESP_GOTO_ON_ERROR(ksz8863_sw_reset(eth_handle), err, TAG, "software reset failed");
+#if CONFIG_EXAMPLE_P3_RMII_CLKI_INTERNAL
+    ESP_GOTO_ON_ERROR(ksz8863_p3_rmii_internal_clk(eth_handle, true), err, TAG, "P3 internal clk config failed");
+#endif
+
+#if CONFIG_EXAMPLE_P3_RMII_CLKI_INVERT
+    ESP_GOTO_ON_ERROR(ksz8863_p3_rmii_clk_invert(eth_handle, true), err, TAG, "P3 invert ckl failed");
+#endif
+err:
+    return ret;
+}
+
+void app_main(void)
+{
+    ESP_LOGW(TAG, "Simple Switch mode Example...\n");
+
+    // Initialize TCP/IP network interface (should be called only once in application)
+    ESP_ERROR_CHECK(esp_netif_init());
+    // Create default event loop that running in background
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    // Init MAC and PHY configs to default
+    eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
+    eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
+
+    eth_esp32_emac_config_t esp32_emac_config = ETH_ESP32_EMAC_DEFAULT_CONFIG();
+
+    phy_config.reset_gpio_num = -1; // KSZ8863 is reset by separate function call since multiple instances exist
+    // MIIM interface is not used since does not provide access to all registers
+    esp32_emac_config.smi_gpio.mdc_num = -1;
+    esp32_emac_config.smi_gpio.mdio_num = -1;
+
+    // Init Host Ethernet Interface (Port 3)
+    esp_eth_mac_t *host_mac = esp_eth_mac_new_esp32(&esp32_emac_config, &mac_config);
+    phy_config.phy_addr = -1; // this PHY is entry point to host
+    esp_eth_phy_t *host_phy = esp_eth_phy_new_ksz8863(&phy_config);
+
+    esp_eth_config_t host_config = ETH_KSZ8863_DEFAULT_CONFIG(host_mac, host_phy);
+    host_config.on_lowlevel_init_done = ksz8863_board_specific_init;
+    esp_eth_handle_t host_eth_handle = NULL;
+    ESP_ERROR_CHECK(esp_eth_driver_install(&host_config, &host_eth_handle));
+
+    // Create new default instance of esp-netif for Host Ethernet Port (P3)
+    esp_netif_config_t cfg = ESP_NETIF_DEFAULT_ETH();
+    esp_netif_t *eth_netif = esp_netif_new(&cfg);
+    ESP_ERROR_CHECK(esp_netif_attach(eth_netif, esp_eth_new_netif_glue(host_eth_handle)));
+
+    // Register user defined event handers
+    ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, &eth_event_handler, &host_eth_handle));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, &got_ip_event_handler, NULL));
+
+    // start Ethernet driver state machines
+    ESP_ERROR_CHECK(esp_eth_start(host_eth_handle));
+
+}
+
+================================================================================
+FILE: examples/switch_mode/main/switch_main.c
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ */
+#include <stdio.h>
+#include <string.h>
+#include <inttypes.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_netif.h"
+#include "esp_eth_driver.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "driver/gpio.h"
+#include "sdkconfig.h"
+#include "esp_check.h"
+
+#include "driver/gpio.h"
+#include "esp_rom_gpio.h"
+#include "esp_rom_sys.h"
+
+// needed for L2 TAP VFS
+#include <stdio.h>
+#include <unistd.h> // read/write
+#include <sys/fcntl.h>
+#include <sys/ioctl.h>
+#include "esp_vfs_l2tap.h"
+#include "lwip/prot/ethernet.h" // Ethernet headers
+#include "errno.h"
+#include "arpa/inet.h" // for ntohs, etc.
+
+#include "esp_eth_ksz8863.h"
+#include "esp_eth_netif_glue_ksz8863.h"
+
+typedef struct {
+    struct eth_hdr header;
+    union {
+        int cnt;
+        char str[44];
+    };
+} test_vfs_eth_tap_msg_t;
+
+static const char *TAG = "switch_example";
+static SemaphoreHandle_t init_done;
+
+static void print_dyn_mac(void *pvParameters)
+{
+    esp_eth_handle_t port_eth_handle = (esp_eth_handle_t) pvParameters;
+    ksz8863_dyn_mac_table_t dyn_mac_tbls[5];
+    ksz8863_mac_tbl_info_t get_tbl_info = {
+        .start_entry = 0,  // read from the first entry
+        .etries_num = 5,   // read 5 entries
+        .dyn_tbls = dyn_mac_tbls,
+    };
+
+    xSemaphoreGive(init_done);
+
+    while (1) {
+        esp_eth_ioctl(port_eth_handle, KSZ8863_ETH_CMD_G_MAC_DYN_TBL, &get_tbl_info);
+        ESP_LOGI(TAG, "Dynamic MAC Table content:");
+        ESP_LOGI(TAG, "valid entries %" PRIu16, dyn_mac_tbls[0].val_entries + 1);
+        for (int i = 0; i < (dyn_mac_tbls[0].val_entries + 1) && i < 5; i++) {
+            ESP_LOGI(TAG, "port %" PRIu8, dyn_mac_tbls[i].src_port + 1);
+            ESP_LOG_BUFFER_HEX(TAG, dyn_mac_tbls[i].mac_addr, 6);
+        }
+        printf("\n");
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+
+// static void transmit_l2test_msgs(void *pvParameters)
+// {
+//     esp_eth_handle_t *port_eth_handles = (esp_eth_handle_t *)pvParameters;
+//     esp_eth_handle_t p1_eth_handle = port_eth_handles[0];
+//     esp_eth_handle_t p2_eth_handle = port_eth_handles[1];
+//     int ret;
+//     int eth_tap_fd_p1 = -1;
+//     int eth_tap_fd_p2 = -1;
+
+//     esp_vfs_l2tap_intf_register(NULL);
+
+//     eth_tap_fd_p1 = open("/dev/net/tap", O_NONBLOCK);
+//     if (eth_tap_fd_p1 < 0) {
+//         ESP_LOGE(TAG, "Unable to open P1 L2 TAP interface: errno %i", errno);
+//         goto err;
+//     }
+//     eth_tap_fd_p2 = open("/dev/net/tap", O_NONBLOCK);
+//     if (eth_tap_fd_p2 < 0) {
+//         ESP_LOGE(TAG, "Unable to open P2 L2 TAP interface: errno %i", errno);
+//         goto err;
+//     }
+
+//     // Set Ethernet interface on which to get raw frames
+//     // Notice the difference to "Two ports mode example", the L2 TAP needs to be bounded to Ethernet interface directly using
+//     // `L2TAP_S_DEVICE_DRV_HNDL` since there is not ESP-NETIF associated with this Ethernet interface
+//     if ((ret = ioctl(eth_tap_fd_p1, L2TAP_S_DEVICE_DRV_HNDL, p1_eth_handle)) == -1) {
+//         ESP_LOGE(TAG, "Unable to bound P1 L2 TAP with Ethernet device: errno %i", errno);
+//         goto err;
+//     }
+//     if ((ret = ioctl(eth_tap_fd_p2, L2TAP_S_DEVICE_DRV_HNDL, p2_eth_handle)) == -1) {
+//         ESP_LOGE(TAG, "Unable to bound P2 L2 TAP with Ethernet device: errno %i", errno);
+//         goto err;
+//     }
+
+//     uint16_t eth_type_filter = 0x7000;
+//     if ((ret = ioctl(eth_tap_fd_p1, L2TAP_S_RCV_FILTER, &eth_type_filter)) == -1) {
+//         ESP_LOGE(TAG, "Unable to configure P1 L2 TAP Ethernet type receive filter: errno %i", errno);
+//         goto err;
+//     }
+//     if ((ret = ioctl(eth_tap_fd_p2, L2TAP_S_RCV_FILTER, &eth_type_filter)) == -1) {
+//         ESP_LOGE(TAG, "Unable to configure P2 L2 TAP Ethernet type receive filter: errno %i", errno);
+//         goto err;
+//     }
+
+//     test_vfs_eth_tap_msg_t test_msg_p1 = {
+//         .header = {
+//             .src.addr = {0},
+//             .dest.addr = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }, // broadcast
+//             .type = ntohs(eth_type_filter),
+//         },
+//         .str = "This is ESP32 L2 TAP test msg from Port: 1"
+//     };
+
+//     test_vfs_eth_tap_msg_t test_msg_p2 = {
+//         .header = {
+//             .src.addr = {0},
+//             .dest.addr = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }, // broadcast
+//             .type = ntohs(eth_type_filter),
+//         },
+//         .str = "This is ESP32 L2 TAP test msg from Port: 2"
+//     };
+
+//     // Set source MAC address in test message
+//     if ((ret = esp_eth_ioctl(p1_eth_handle, ETH_CMD_G_MAC_ADDR, test_msg_p1.header.src.addr)) == -1) {
+//         ESP_LOGE(TAG, "get P1 MAC addr error");
+//     }
+//     if ((ret = esp_eth_ioctl(p2_eth_handle, ETH_CMD_G_MAC_ADDR, test_msg_p2.header.src.addr)) == -1) {
+//         ESP_LOGE(TAG, "get P2 MAC addr error");
+//     }
+
+//     xSemaphoreGive(init_done);
+
+//     while (1) {
+//         ret = write(eth_tap_fd_p1, &test_msg_p1, sizeof(test_msg_p1));
+//         if (ret == -1) {
+//             ESP_LOGE(TAG, "P1 L2 TAP write error, errno: %i\n", errno);
+//         }
+//         ret = write(eth_tap_fd_p2, &test_msg_p2, sizeof(test_msg_p2));
+//         if (ret == -1) {
+//             ESP_LOGE(TAG, "P2 L2 TAP write error, errno: %i\n", errno);
+//         }
+//         vTaskDelay(pdMS_TO_TICKS(2000));
+//     }
+// err:
+//     if (eth_tap_fd_p1 != -1) {
+//         close(eth_tap_fd_p1);
+//     }
+//     if (eth_tap_fd_p2 != -1) {
+//         close(eth_tap_fd_p2);
+//     }
+//     vTaskDelete(NULL);
+// }
+
+/** Event handler for Ethernet events */
+static void eth_event_handler(void *arg, esp_event_base_t event_base,
+                              int32_t event_id, void *event_data)
+{
+    uint8_t mac_addr[6] = {0};
+    int32_t port_num;
+    esp_err_t ret;
+    /* we can get the ethernet driver handle from event data */
+    esp_eth_handle_t eth_handle = *(esp_eth_handle_t *)event_data;
+    /* we should not try to use KSZ8863-specific ioctl commands with the general host handle, only with port handles */
+    esp_eth_handle_t host_eth_handle = *(esp_eth_handle_t *)arg;
+
+    switch (event_id) {
+    case ETHERNET_EVENT_CONNECTED:
+        esp_eth_ioctl(eth_handle, ETH_CMD_G_MAC_ADDR, mac_addr);
+        ret = eth_handle != host_eth_handle ? esp_eth_ioctl(eth_handle, KSZ8863_ETH_CMD_G_PORT_NUM, &port_num) : ESP_FAIL;
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "Ethernet Link Up Port %" PRIi32, port_num + 1);
+        } else {
+            ESP_LOGI(TAG, "Ethernet Link Up");
+        }
+        ESP_LOGI(TAG, "Ethernet HW Addr %02x:%02x:%02x:%02x:%02x:%02x",
+                 mac_addr[0], mac_addr[1], mac_addr[2], mac_addr[3], mac_addr[4], mac_addr[5]);
+        break;
+    case ETHERNET_EVENT_DISCONNECTED:
+        ret = eth_handle != host_eth_handle ? esp_eth_ioctl(eth_handle, KSZ8863_ETH_CMD_G_PORT_NUM, &port_num) : ESP_FAIL;
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "Ethernet Link Down Port %" PRIi32, port_num + 1);
+        } else {
+            ESP_LOGI(TAG, "Ethernet Link Down");
+        }
+        break;
+    case ETHERNET_EVENT_START:
+        ESP_LOGI(TAG, "Ethernet Started");
+        break;
+    case ETHERNET_EVENT_STOP:
+        ESP_LOGI(TAG, "Ethernet Stopped");
+        break;
+    default:
+        break;
+    }
+}
+
+/** Event handler for IP_EVENT_ETH_GOT_IP */
+static void got_ip_event_handler(void *arg, esp_event_base_t event_base,
+                                 int32_t event_id, void *event_data)
+{
+    ip_event_got_ip_t *event = (ip_event_got_ip_t *) event_data;
+    const esp_netif_ip_info_t *ip_info = &event->ip_info;
+
+    ESP_LOGI(TAG, "Ethernet Got IP Address");
+    ESP_LOGI(TAG, "~~~~~~~~~~~");
+    ESP_LOGI(TAG, "ETHIP:" IPSTR, IP2STR(&ip_info->ip));
+    ESP_LOGI(TAG, "ETHMASK:" IPSTR, IP2STR(&ip_info->netmask));
+    ESP_LOGI(TAG, "ETHGW:" IPSTR, IP2STR(&ip_info->gw));
+    ESP_LOGI(TAG, "~~~~~~~~~~~");
+}
+
+// board specific initialization routine, user to update per specific needs
+esp_err_t ksz8863_board_specific_init(esp_eth_handle_t eth_handle)
+{
+    esp_err_t ret = ESP_OK;
+
+#if CONFIG_EXAMPLE_CTRL_I2C
+    // initialize I2C interface
+    i2c_master_bus_config_t i2c_mst_config = {
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .i2c_port = CONFIG_EXAMPLE_I2C_MASTER_PORT,
+        .scl_io_num = CONFIG_EXAMPLE_I2C_SCL_GPIO,
+        .sda_io_num = CONFIG_EXAMPLE_I2C_SDA_GPIO,
+        .glitch_ignore_cnt = 7,
+    };
+    i2c_master_bus_handle_t bus_handle;
+    ESP_GOTO_ON_ERROR(i2c_new_master_bus(&i2c_mst_config, &bus_handle), err, TAG, "I2C initialization failed");
+    ksz8863_ctrl_i2c_config_t i2c_dev_config = {
+        .bus_handle = bus_handle,
+        .dev_addr = KSZ8863_I2C_DEV_ADDR,
+        .i2c_port = CONFIG_EXAMPLE_I2C_MASTER_PORT,
+        .scl_speed_hz = CONFIG_EXAMPLE_I2C_CLOCK_KHZ * 1000
+    };
+    ksz8863_ctrl_intf_config_t ctrl_intf_cfg = {
+        .host_mode = KSZ8863_I2C_MODE,
+        .i2c_dev_config = &i2c_dev_config,
+    };
+#elif CONFIG_EXAMPLE_CTRL_SPI
+    spi_bus_config_t buscfg = {
+        .miso_io_num = CONFIG_EXAMPLE_ETH_SPI_MISO_GPIO,
+        .mosi_io_num = CONFIG_EXAMPLE_ETH_SPI_MOSI_GPIO,
+        .sclk_io_num = CONFIG_EXAMPLE_ETH_SPI_SCLK_GPIO,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+    };
+    ESP_ERROR_CHECK(spi_bus_initialize(CONFIG_EXAMPLE_ETH_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO));
+
+    ksz8863_ctrl_spi_config_t spi_dev_config = {
+        .host_id = CONFIG_EXAMPLE_ETH_SPI_HOST,
+        .clock_speed_hz = CONFIG_EXAMPLE_ETH_SPI_CLOCK_MHZ * 1000 * 1000,
+        .spics_io_num = CONFIG_EXAMPLE_ETH_SPI_CS_GPIO,
+    };
+    ksz8863_ctrl_intf_config_t ctrl_intf_cfg = {
+        .host_mode = KSZ8863_SPI_MODE,
+        .spi_dev_config = &spi_dev_config,
+    };
+#endif
+    ESP_GOTO_ON_ERROR(ksz8863_ctrl_intf_init(&ctrl_intf_cfg), err, TAG, "KSZ8863 control interface initialization failed");
+
+#ifdef CONFIG_EXAMPLE_EXTERNAL_CLK_EN
+    // Enable KSZ's external CLK
+    esp_rom_gpio_pad_select_gpio(CONFIG_EXAMPLE_EXTERNAL_CLK_EN_GPIO);
+    gpio_set_direction(CONFIG_EXAMPLE_EXTERNAL_CLK_EN_GPIO, GPIO_MODE_OUTPUT);
+    gpio_set_level(CONFIG_EXAMPLE_EXTERNAL_CLK_EN_GPIO, 1);
+#endif
+
+    ESP_GOTO_ON_ERROR(ksz8863_hw_reset(CONFIG_EXAMPLE_KSZ8863_RST_GPIO), err, TAG, "hardware reset failed");
+    // it does not make much sense to execute SW reset right after HW reset but it is present here for demonstration purposes
+    ESP_GOTO_ON_ERROR(ksz8863_sw_reset(eth_handle), err, TAG, "software reset failed");
+#if CONFIG_EXAMPLE_P3_RMII_CLKI_INTERNAL
+    ESP_GOTO_ON_ERROR(ksz8863_p3_rmii_internal_clk(eth_handle, true), err, TAG, "P3 internal clk config failed");
+#endif
+
+#if CONFIG_EXAMPLE_P3_RMII_CLKI_INVERT
+    ESP_GOTO_ON_ERROR(ksz8863_p3_rmii_clk_invert(eth_handle, true), err, TAG, "P3 invert ckl failed");
+#endif
+err:
+    return ret;
+}
+
+void app_main(void)
+{
+    ESP_LOGW(TAG, "Switch with Tail Tagging mode...\n");
+
+    // Initialize TCP/IP network interface (should be called only once in application)
+    ESP_ERROR_CHECK(esp_netif_init());
+    // Create default event loop that running in background
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    // Init MAC and PHY configs to default
+    eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
+    eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
+
+    eth_esp32_emac_config_t esp32_emac_config = ETH_ESP32_EMAC_DEFAULT_CONFIG();
+
+    phy_config.reset_gpio_num = -1; // KSZ8863 is reset by separate function call since multiple instances exist
+    // MIIM interface is not used since does not provide access to all registers
+    esp32_emac_config.smi_gpio.mdc_num = -1;
+    esp32_emac_config.smi_gpio.mdio_num = -1;
+
+    // Init Host Ethernet Interface (Port 3)
+    esp_eth_mac_t *host_mac = esp_eth_mac_new_esp32(&esp32_emac_config, &mac_config);
+    phy_config.phy_addr = -1; // this PHY is entry point to host
+    esp_eth_phy_t *host_phy = esp_eth_phy_new_ksz8863(&phy_config);
+
+    esp_eth_config_t host_config = ETH_KSZ8863_DEFAULT_CONFIG(host_mac, host_phy);
+    host_config.on_lowlevel_init_done = ksz8863_board_specific_init;
+    esp_eth_handle_t host_eth_handle = NULL;
+    ESP_ERROR_CHECK(esp_eth_driver_install(&host_config, &host_eth_handle));
+
+    // Init P1 Ethernet Interface
+    ksz8863_eth_mac_config_t ksz8863_pmac_config = {
+        .pmac_mode = KSZ8863_SWITCH_MODE,
+        .port_num = KSZ8863_PORT_1,
+    };
+    esp_eth_mac_t *p1_mac = esp_eth_mac_new_ksz8863(&ksz8863_pmac_config, &mac_config);
+    phy_config.phy_addr = KSZ8863_PORT_1;
+    esp_eth_phy_t *p1_phy = esp_eth_phy_new_ksz8863(&phy_config);
+
+    esp_eth_config_t p1_config = ETH_KSZ8863_DEFAULT_CONFIG(p1_mac, p1_phy);
+    esp_eth_handle_t p1_eth_handle = NULL;
+    ESP_ERROR_CHECK(esp_eth_driver_install(&p1_config, &p1_eth_handle));
+
+    // Init P2 Ethernet Interface
+    ksz8863_pmac_config.port_num = KSZ8863_PORT_2;
+    esp_eth_mac_t *p2_mac = esp_eth_mac_new_ksz8863(&ksz8863_pmac_config, &mac_config);
+    phy_config.phy_addr = KSZ8863_PORT_2;
+    esp_eth_phy_t *p2_phy = esp_eth_phy_new_ksz8863(&phy_config);
+
+    esp_eth_config_t p2_config = ETH_KSZ8863_DEFAULT_CONFIG(p2_mac, p2_phy);
+    esp_eth_handle_t p2_eth_handle = NULL;
+    ESP_ERROR_CHECK(esp_eth_driver_install(&p2_config, &p2_eth_handle));
+
+    // Set KSZ8863 Ports 1/2 MAC addresses the same as Host MAC address since all represent the same device
+    uint8_t host_mac_addr[ETH_ADDR_LEN];
+    ESP_ERROR_CHECK(esp_eth_ioctl(host_eth_handle, ETH_CMD_G_MAC_ADDR, host_mac_addr));
+    ESP_ERROR_CHECK(esp_eth_ioctl(p1_eth_handle, ETH_CMD_S_MAC_ADDR, host_mac_addr));
+    ESP_ERROR_CHECK(esp_eth_ioctl(p2_eth_handle, ETH_CMD_S_MAC_ADDR, host_mac_addr));
+
+    bool enable = true;
+    // Tail Tagging needs to be enabled of course
+    ESP_ERROR_CHECK(esp_eth_ioctl(p1_eth_handle, KSZ8863_ETH_CMD_S_TAIL_TAG, &enable));
+
+    // Create new default instance of esp-netif which is associated with IP stack
+    esp_netif_config_t cfg = ESP_NETIF_DEFAULT_ETH();
+    esp_netif_t *eth_netif = esp_netif_new(&cfg);
+    ksz8863_esp_eth_netif_glue_config_t sw_netif_glue_cfg = KSZ8863_DEFAULT_NETIF_GLUE_CONFIG(
+                host_eth_handle,
+                p1_eth_handle,
+                p2_eth_handle
+            );
+    ESP_ERROR_CHECK(esp_netif_attach(eth_netif, ksz8863_esp_eth_new_netif_glue_switch(&sw_netif_glue_cfg)));
+
+    // Register user defined event handers
+    ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, &eth_event_handler, &host_eth_handle));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, &got_ip_event_handler, NULL));
+
+    // start Ethernet driver state machines
+    ESP_ERROR_CHECK(esp_eth_start(host_eth_handle));
+    ESP_ERROR_CHECK(esp_eth_start(p1_eth_handle));
+    ESP_ERROR_CHECK(esp_eth_start(p2_eth_handle));
+
+    // Sync semaphore is needed since main task local variables are used during initialization in other tasks
+    init_done = xSemaphoreCreateBinary();
+    assert(init_done);
+
+    // Periodically print content of Dynamic MAC table
+    xTaskCreate(print_dyn_mac, "print_dyn_mac", 4096, p1_eth_handle, 5, NULL);
+    xSemaphoreTake(init_done, portMAX_DELAY);
+    // Periodically send L2 test messages at each port
+    esp_eth_handle_t port_eth_handles[2] = { p1_eth_handle, p2_eth_handle };
+    //xTaskCreate(transmit_l2test_msgs, "tx_test_msgs", 4096, port_eth_handles, 4, NULL);
+    xSemaphoreTake(init_done, portMAX_DELAY);
+
+    vSemaphoreDelete(init_done);
+}
+
+================================================================================
+FILE: examples/two_ports_mode/main/two_ports_main.c
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Unlicense OR CC0-1.0
+ */
+#include <stdio.h>
+#include <string.h>
+#include <inttypes.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_netif.h"
+#include "esp_eth.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "driver/gpio.h"
+#include "sdkconfig.h"
+#include "esp_check.h"
+
+#include "driver/gpio.h"
+#include "esp_rom_gpio.h"
+#include "esp_rom_sys.h"
+
+// needed for L2 TAP VFS
+#include <stdio.h>
+#include <unistd.h> // read/write
+#include <sys/fcntl.h>
+#include <sys/ioctl.h>
+#include "esp_vfs_l2tap.h"
+#include "lwip/prot/ethernet.h" // Ethernet headers
+#include "errno.h"
+#include "arpa/inet.h" // for ntohs, etc.
+
+#include "esp_eth_ksz8863.h"
+
+typedef struct {
+    struct eth_hdr header;
+    union {
+        int cnt;
+        char str[44];
+    };
+} test_vfs_eth_tap_msg_t;
+
+static const char *TAG = "ksz8863_eth_example";
+static SemaphoreHandle_t init_done;
+
+static void print_dyn_mac(void *pvParameters)
+{
+    esp_eth_handle_t port_eth_handle = (esp_eth_handle_t) pvParameters;
+    ksz8863_dyn_mac_table_t dyn_mac_tbls[5];
+    ksz8863_mac_tbl_info_t get_tbl_info = {
+        .start_entry = 0,  // read from the first entry
+        .etries_num = 5,   // read 5 entries
+        .dyn_tbls = dyn_mac_tbls,
+    };
+
+    xSemaphoreGive(init_done);
+
+    while (1) {
+        esp_eth_ioctl(port_eth_handle, KSZ8863_ETH_CMD_G_MAC_DYN_TBL, &get_tbl_info);
+        ESP_LOGI(TAG, "Dynamic MAC Table content:");
+        ESP_LOGI(TAG, "valid entries %" PRIu16, dyn_mac_tbls[0].val_entries + 1);
+        for (int i = 0; i < (dyn_mac_tbls[0].val_entries + 1) && i < 5; i++) {
+            ESP_LOGI(TAG, "port %" PRIu8, dyn_mac_tbls[i].src_port + 1);
+            ESP_LOG_BUFFER_HEX(TAG, dyn_mac_tbls[i].mac_addr, 6);
+        }
+        printf("\n");
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+}
+
+static void transmit_l2test_msgs(void *pvParameters)
+{
+    esp_vfs_l2tap_intf_register(NULL);
+    int ret;
+    int eth_tap_fd_p1 = -1;
+    int eth_tap_fd_p2 = -1;
+
+    eth_tap_fd_p1 = open("/dev/net/tap", O_NONBLOCK);
+    if (eth_tap_fd_p1 < 0) {
+        ESP_LOGE(TAG, "Unable to open P1 L2 TAP interface: errno %i", errno);
+        goto err;
+    }
+    eth_tap_fd_p2 = open("/dev/net/tap", O_NONBLOCK);
+    if (eth_tap_fd_p2 < 0) {
+        ESP_LOGE(TAG, "Unable to open P2 L2 TAP interface: errno %i", errno);
+        goto err;
+    }
+    uint16_t eth_type_filter = 0x7000;
+    // Set Ethernet interface on which to get raw frames
+    if ((ret = ioctl(eth_tap_fd_p1, L2TAP_S_INTF_DEVICE, "ETH_0")) == -1) {
+        ESP_LOGE(TAG, "Unable to bound P1 L2 TAP with Ethernet device: errno %i", errno);
+        goto err;
+    }
+    if ((ret = ioctl(eth_tap_fd_p2, L2TAP_S_INTF_DEVICE, "ETH_1")) == -1) {
+        ESP_LOGE(TAG, "Unable to bound P2 L2 TAP with Ethernet device: errno %i", errno);
+        goto err;
+    }
+
+    if ((ret = ioctl(eth_tap_fd_p1, L2TAP_S_RCV_FILTER, &eth_type_filter)) == -1) {
+        ESP_LOGE(TAG, "Unable to configure P1 L2 TAP Ethernet type receive filter: errno %i", errno);
+        goto err;
+    }
+    if ((ret = ioctl(eth_tap_fd_p2, L2TAP_S_RCV_FILTER, &eth_type_filter)) == -1) {
+        ESP_LOGE(TAG, "Unable to configure P2 L2 TAP Ethernet type receive filter: errno %i", errno);
+        goto err;
+    }
+
+    esp_eth_handle_t p1_eth_handle = esp_netif_get_io_driver(esp_netif_get_handle_from_ifkey("ETH_0"));
+    esp_eth_handle_t p2_eth_handle = esp_netif_get_io_driver(esp_netif_get_handle_from_ifkey("ETH_1"));
+
+    test_vfs_eth_tap_msg_t test_msg_p1 = {
+        .header = {
+            .src.addr = {0},
+            .dest.addr = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }, // broadcast
+            .type = ntohs(eth_type_filter),
+        },
+        .str = "This is ESP32 L2 TAP test msg from Port: 1"
+    };
+
+    test_vfs_eth_tap_msg_t test_msg_p2 = {
+        .header = {
+            .src.addr = {0},
+            .dest.addr = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }, // broadcast
+            .type = ntohs(eth_type_filter),
+        },
+        .str = "This is ESP32 L2 TAP test msg from Port: 2"
+    };
+
+    // Set source MAC address in test message
+    if ((ret = esp_eth_ioctl(p1_eth_handle, ETH_CMD_G_MAC_ADDR, test_msg_p1.header.src.addr)) == -1) {
+        ESP_LOGE(TAG, "get P1 MAC addr error");
+    }
+    if ((ret = esp_eth_ioctl(p2_eth_handle, ETH_CMD_G_MAC_ADDR, test_msg_p2.header.src.addr)) == -1) {
+        ESP_LOGE(TAG, "get P2 MAC addr error");
+    }
+
+    while (1) {
+        ret = write(eth_tap_fd_p1, &test_msg_p1, sizeof(test_msg_p1));
+        if (ret == -1) {
+            ESP_LOGE(TAG, "P1 L2 TAP write error, errno: %i\n", errno);
+        }
+        ret = write(eth_tap_fd_p2, &test_msg_p2, sizeof(test_msg_p2));
+        if (ret == -1) {
+            ESP_LOGE(TAG, "P2 L2 TAP write error, errno: %i\n", errno);
+        }
+        vTaskDelay(pdMS_TO_TICKS(2000));
+    }
+err:
+    if (eth_tap_fd_p1 != -1) {
+        close(eth_tap_fd_p1);
+    }
+    if (eth_tap_fd_p2 != -1) {
+        close(eth_tap_fd_p2);
+    }
+    vTaskDelete(NULL);
+}
+
+/** Event handler for Ethernet events */
+static void eth_event_handler(void *arg, esp_event_base_t event_base,
+                              int32_t event_id, void *event_data)
+{
+    uint8_t mac_addr[6] = {0};
+    int32_t port_num;
+    esp_err_t ret;
+    /* we can get the ethernet driver handle from event data */
+    esp_eth_handle_t eth_handle = *(esp_eth_handle_t *)event_data;
+    /* we should not try to use KSZ8863-specific ioctl commands with the general host handle, only with port handles */
+    esp_eth_handle_t host_eth_handle = *(esp_eth_handle_t *)arg;
+
+    switch (event_id) {
+    case ETHERNET_EVENT_CONNECTED:
+        esp_eth_ioctl(eth_handle, ETH_CMD_G_MAC_ADDR, mac_addr);
+        ret = eth_handle != host_eth_handle ? esp_eth_ioctl(eth_handle, KSZ8863_ETH_CMD_G_PORT_NUM, &port_num) : ESP_FAIL;
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "Ethernet Link Up Port %" PRIi32, port_num + 1);
+        } else {
+            ESP_LOGI(TAG, "Ethernet Link Up");
+        }
+        ESP_LOGI(TAG, "Ethernet HW Addr %02x:%02x:%02x:%02x:%02x:%02x",
+                 mac_addr[0], mac_addr[1], mac_addr[2], mac_addr[3], mac_addr[4], mac_addr[5]);
+        break;
+    case ETHERNET_EVENT_DISCONNECTED:
+        ret = eth_handle != host_eth_handle ? esp_eth_ioctl(eth_handle, KSZ8863_ETH_CMD_G_PORT_NUM, &port_num) : ESP_FAIL;
+        if (ret == ESP_OK) {
+            ESP_LOGI(TAG, "Ethernet Link Down Port %" PRIi32, port_num + 1);
+        } else {
+            ESP_LOGI(TAG, "Ethernet Link Down");
+        }
+        break;
+    case ETHERNET_EVENT_START:
+        ESP_LOGI(TAG, "Ethernet Started");
+        break;
+    case ETHERNET_EVENT_STOP:
+        ESP_LOGI(TAG, "Ethernet Stopped");
+        break;
+    default:
+        break;
+    }
+}
+
+/** Event handler for IP_EVENT_ETH_GOT_IP */
+static void got_ip_event_handler(void *arg, esp_event_base_t event_base,
+                                 int32_t event_id, void *event_data)
+{
+    ip_event_got_ip_t *event = (ip_event_got_ip_t *) event_data;
+    const esp_netif_ip_info_t *ip_info = &event->ip_info;
+
+    ESP_LOGI(TAG, "Ethernet Got IP Address");
+    ESP_LOGI(TAG, "~~~~~~~~~~~");
+    ESP_LOGI(TAG, "ETHIP:" IPSTR, IP2STR(&ip_info->ip));
+    ESP_LOGI(TAG, "ETHMASK:" IPSTR, IP2STR(&ip_info->netmask));
+    ESP_LOGI(TAG, "ETHGW:" IPSTR, IP2STR(&ip_info->gw));
+    ESP_LOGI(TAG, "~~~~~~~~~~~");
+}
+
+// board specific initialization routine, user to update per specific needs
+esp_err_t ksz8863_board_specific_init(esp_eth_handle_t eth_handle)
+{
+    esp_err_t ret = ESP_OK;
+
+#if CONFIG_EXAMPLE_CTRL_I2C
+    // initialize I2C interface
+    i2c_master_bus_config_t i2c_mst_config = {
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .i2c_port = CONFIG_EXAMPLE_I2C_MASTER_PORT,
+        .scl_io_num = CONFIG_EXAMPLE_I2C_SCL_GPIO,
+        .sda_io_num = CONFIG_EXAMPLE_I2C_SDA_GPIO,
+        .glitch_ignore_cnt = 7,
+    };
+    i2c_master_bus_handle_t bus_handle;
+    ESP_GOTO_ON_ERROR(i2c_new_master_bus(&i2c_mst_config, &bus_handle), err, TAG, "I2C initialization failed");
+    ksz8863_ctrl_i2c_config_t i2c_dev_config = {
+        .bus_handle = bus_handle,
+        .dev_addr = KSZ8863_I2C_DEV_ADDR,
+        .i2c_port = CONFIG_EXAMPLE_I2C_MASTER_PORT,
+        .scl_speed_hz = CONFIG_EXAMPLE_I2C_CLOCK_KHZ * 1000
+    };
+    ksz8863_ctrl_intf_config_t ctrl_intf_cfg = {
+        .host_mode = KSZ8863_I2C_MODE,
+        .i2c_dev_config = &i2c_dev_config,
+    };
+#elif CONFIG_EXAMPLE_CTRL_SPI
+    spi_bus_config_t buscfg = {
+        .miso_io_num = CONFIG_EXAMPLE_ETH_SPI_MISO_GPIO,
+        .mosi_io_num = CONFIG_EXAMPLE_ETH_SPI_MOSI_GPIO,
+        .sclk_io_num = CONFIG_EXAMPLE_ETH_SPI_SCLK_GPIO,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+    };
+    ESP_ERROR_CHECK(spi_bus_initialize(CONFIG_EXAMPLE_ETH_SPI_HOST, &buscfg, SPI_DMA_CH_AUTO));
+
+    ksz8863_ctrl_spi_config_t spi_dev_config = {
+        .host_id = CONFIG_EXAMPLE_ETH_SPI_HOST,
+        .clock_speed_hz = CONFIG_EXAMPLE_ETH_SPI_CLOCK_MHZ * 1000 * 1000,
+        .spics_io_num = CONFIG_EXAMPLE_ETH_SPI_CS_GPIO,
+    };
+    ksz8863_ctrl_intf_config_t ctrl_intf_cfg = {
+        .host_mode = KSZ8863_SPI_MODE,
+        .spi_dev_config = &spi_dev_config,
+    };
+#endif
+    ESP_GOTO_ON_ERROR(ksz8863_ctrl_intf_init(&ctrl_intf_cfg), err, TAG, "KSZ8863 control interface initialization failed");
+
+#ifdef CONFIG_EXAMPLE_EXTERNAL_CLK_EN
+    // Enable KSZ's external CLK
+    esp_rom_gpio_pad_select_gpio(CONFIG_EXAMPLE_EXTERNAL_CLK_EN_GPIO);
+    gpio_set_direction(CONFIG_EXAMPLE_EXTERNAL_CLK_EN_GPIO, GPIO_MODE_OUTPUT);
+    gpio_set_level(CONFIG_EXAMPLE_EXTERNAL_CLK_EN_GPIO, 1);
+#endif
+
+    ESP_GOTO_ON_ERROR(ksz8863_hw_reset(CONFIG_EXAMPLE_KSZ8863_RST_GPIO), err, TAG, "hardware reset failed");
+    // it does not make much sense to execute SW reset right after HW reset but it is present here for demonstration purposes
+    ESP_GOTO_ON_ERROR(ksz8863_sw_reset(eth_handle), err, TAG, "software reset failed");
+#if CONFIG_EXAMPLE_P3_RMII_CLKI_INTERNAL
+    ESP_GOTO_ON_ERROR(ksz8863_p3_rmii_internal_clk(eth_handle, true), err, TAG, "P3 internal clk config failed");
+#endif
+
+#if CONFIG_EXAMPLE_P3_RMII_CLKI_INVERT
+    ESP_GOTO_ON_ERROR(ksz8863_p3_rmii_clk_invert(eth_handle, true), err, TAG, "P3 invert ckl failed");
+#endif
+err:
+    return ret;
+}
+
+void app_main(void)
+{
+    ESP_LOGW(TAG, "Two Port endpoints mode Example...\n");
+
+    // Initialize TCP/IP network interface (should be called only once in application)
+    ESP_ERROR_CHECK(esp_netif_init());
+    // Create default event loop that running in background
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    // Init MAC and PHY configs to default
+    eth_mac_config_t mac_config = ETH_MAC_DEFAULT_CONFIG();
+    eth_phy_config_t phy_config = ETH_PHY_DEFAULT_CONFIG();
+
+    eth_esp32_emac_config_t esp32_emac_config = ETH_ESP32_EMAC_DEFAULT_CONFIG();
+
+    phy_config.reset_gpio_num = -1; // KSZ8863 is reset by separate function call since multiple instances exist
+    // MIIM interface is not used since does not provide access to all registers
+    esp32_emac_config.smi_gpio.mdc_num = -1;
+    esp32_emac_config.smi_gpio.mdio_num = -1;
+
+    // Init Host Ethernet Interface (Port 3)
+    esp_eth_mac_t *host_mac = esp_eth_mac_new_esp32(&esp32_emac_config, &mac_config);
+    phy_config.phy_addr = -1; // this PHY is entry point to host
+    esp_eth_phy_t *host_phy = esp_eth_phy_new_ksz8863(&phy_config);
+
+    esp_eth_config_t host_config = ETH_KSZ8863_DEFAULT_CONFIG(host_mac, host_phy);
+    host_config.on_lowlevel_init_done = ksz8863_board_specific_init;
+    esp_eth_handle_t host_eth_handle = NULL;
+    ESP_ERROR_CHECK(esp_eth_driver_install(&host_config, &host_eth_handle));
+
+    // Init P1 Ethernet Interface
+    ksz8863_eth_mac_config_t ksz8863_pmac_config = {
+        .pmac_mode = KSZ8863_PORT_MODE,
+        .port_num = KSZ8863_PORT_1,
+    };
+    esp_eth_mac_t *p1_mac = esp_eth_mac_new_ksz8863(&ksz8863_pmac_config, &mac_config);
+    phy_config.phy_addr = KSZ8863_PORT_1;
+    esp_eth_phy_t *p1_phy = esp_eth_phy_new_ksz8863(&phy_config);
+
+    esp_eth_config_t p1_config = ETH_KSZ8863_DEFAULT_CONFIG(p1_mac, p1_phy);
+    esp_eth_handle_t p1_eth_handle = NULL;
+    ESP_ERROR_CHECK(esp_eth_driver_install(&p1_config, &p1_eth_handle));
+
+    // Init P2 Ethernet Interface
+    ksz8863_pmac_config.port_num = KSZ8863_PORT_2;
+    esp_eth_mac_t *p2_mac = esp_eth_mac_new_ksz8863(&ksz8863_pmac_config, &mac_config);
+    phy_config.phy_addr = KSZ8863_PORT_2;
+    esp_eth_phy_t *p2_phy = esp_eth_phy_new_ksz8863(&phy_config);
+
+    esp_eth_config_t p2_config = ETH_KSZ8863_DEFAULT_CONFIG(p2_mac, p2_phy);
+    esp_eth_handle_t p2_eth_handle = NULL;
+    ESP_ERROR_CHECK(esp_eth_driver_install(&p2_config, &p2_eth_handle));
+
+    // KSZ8863 Ports 1/2 does not have any default MAC
+    ESP_ERROR_CHECK(esp_eth_ioctl(p1_eth_handle, ETH_CMD_S_MAC_ADDR, (uint8_t[]) {
+        0x8c, 0x4b, 0x14, 0x0a, 0x14, 0x00
+    }));
+    ESP_ERROR_CHECK(esp_eth_ioctl(p2_eth_handle, ETH_CMD_S_MAC_ADDR, (uint8_t[]) {
+        0x8c, 0x4b, 0x14, 0x0a, 0x14, 0x01
+    }));
+
+    bool enable = true;
+    // Internal EMAC needs to receive frames from other KSZ8863 ports => do not perform any filterring
+    ESP_ERROR_CHECK(esp_eth_ioctl(host_eth_handle, ETH_CMD_S_PROMISCUOUS, &enable));
+
+    // Register Ports to which forward traffic received by "host eth"
+    ksz8863_register_tail_tag_port(p1_eth_handle, 0);
+    ksz8863_register_tail_tag_port(p2_eth_handle, 1);
+    // Make "host eth" decide where to forward traffic (i.e. to registered ports)
+    ESP_ERROR_CHECK(esp_eth_update_input_path(host_eth_handle, ksz8863_eth_tail_tag_port_forward, NULL));
+    // Register "host eth" so it could be used by Ports for transmit
+    ESP_ERROR_CHECK(ksz8863_register_host_eth_hndl(host_eth_handle));
+
+    // Create instance(s) of esp-netif for Port1 & Port 2 Ethernets
+    esp_netif_inherent_config_t esp_netif_config = ESP_NETIF_INHERENT_DEFAULT_ETH();
+    esp_netif_config_t netif_cfg = {
+        .base = &esp_netif_config,
+        .stack = ESP_NETIF_NETSTACK_DEFAULT_ETH
+    };
+    esp_netif_t *eth_netif_port[2] = { NULL };
+    char if_key_str[10];
+    char if_desc_str[10];
+    char num_str[3];
+    for (int i = 0; i < 2; i++) {
+        itoa(i, num_str, 10);
+        strcat(strcpy(if_key_str, "ETH_"), num_str);
+        strcat(strcpy(if_desc_str, "eth"), num_str);
+        esp_netif_config.if_key = if_key_str;
+        esp_netif_config.if_desc = if_desc_str;
+        esp_netif_config.route_prio = 30 - i;
+        eth_netif_port[i] = esp_netif_new(&netif_cfg);
+    }
+    ESP_ERROR_CHECK(esp_netif_attach(eth_netif_port[0], esp_eth_new_netif_glue(p1_eth_handle)));
+    ESP_ERROR_CHECK(esp_netif_attach(eth_netif_port[1], esp_eth_new_netif_glue(p2_eth_handle)));
+
+    // Register user defined event handers
+    ESP_ERROR_CHECK(esp_event_handler_register(ETH_EVENT, ESP_EVENT_ANY_ID, &eth_event_handler, &host_eth_handle));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, &got_ip_event_handler, NULL));
+
+    // start Ethernet driver state machines
+    ESP_ERROR_CHECK(esp_eth_start(host_eth_handle));
+    ESP_ERROR_CHECK(esp_eth_start(p1_eth_handle));
+    ESP_ERROR_CHECK(esp_eth_start(p2_eth_handle));
+
+    // Sync semaphore is needed since main task local variables are used during initialization in other tasks
+    init_done = xSemaphoreCreateBinary();
+    assert(init_done);
+
+    // Periodically print content of Dynamic MAC table
+    xTaskCreate(print_dyn_mac, "print_dyn_mac", 4096, p1_eth_handle, 5, NULL);
+    xSemaphoreTake(init_done, portMAX_DELAY);
+    // Periodically send L2 test messages at each port
+    xTaskCreate(transmit_l2test_msgs, "tx_test_msgs", 4096, NULL, 4, NULL);
+
+    vSemaphoreDelete(init_done);
+
+    // The below is just for demonstration purpose...
+    // The first entry of static MAC table is not modifiable in Two Ports mode hence, it is interesting to see what is located here.
+    // The first entry defines to forward all broadcast traffic to Host (P3) port and so ensure that P1 & P2 act as independent ports
+    // even for broadcasted frames.
+    ksz8863_sta_mac_table_t sta_mac_tbls[3];
+    ksz8863_mac_tbl_info_t get_sta_tbl_info = {
+        .start_entry = 0,
+        .etries_num = 3,
+        .sta_tbls = sta_mac_tbls,
+    };
+
+    esp_eth_ioctl(p1_eth_handle, KSZ8863_ETH_CMD_G_MAC_STA_TBL, &get_sta_tbl_info);
+    ESP_LOGI(TAG, "static MAC table content:");
+    for (uint32_t i = 0; i < 3; i++) {
+        ESP_LOGI(TAG, "fwd port %" PRIu16, sta_mac_tbls[i].fwd_ports);
+        ESP_LOGI(TAG, "valid %" PRIu16, sta_mac_tbls[i].entry_val);
+        ESP_LOG_BUFFER_HEX(TAG, sta_mac_tbls[i].mac_addr, 6);
+        printf("\n");
+    }
+}
+
+================================================================================
+FILE: include/esp_eth_ksz8863.h
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2021-2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+
+#include "esp_eth_driver.h" // for esp_eth_handle_t
+#include "ksz8863.h"
+#include "ksz8863_ctrl.h"
+#include "esp_eth_mac_ksz8863.h"
+#include "esp_eth_phy_ksz8863.h"
+
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define KSZ8863_PORT_1 (0)
+#define KSZ8863_PORT_2 (1)
+
+/**
+ * @brief Default configuration for KSZ8863 Ethernet driver
+ *
+ */
+#define ETH_KSZ8863_DEFAULT_CONFIG(emac, ephy)      \
+    {                                               \
+        .mac = emac,                                \
+        .phy = ephy,                                \
+        .check_link_period_ms = 2000,               \
+        .stack_input = NULL,                        \
+        .on_lowlevel_init_done = NULL,              \
+        .on_lowlevel_deinit_done = NULL,            \
+        .read_phy_reg = ksz8863_phy_reg_read,       \
+        .write_phy_reg = ksz8863_phy_reg_write,     \
+    }
+
+typedef enum {
+    KSZ8863_ETH_CMD_S_START_SWITCH = ETH_CMD_CUSTOM_MAC_CMDS,
+    KSZ8863_ETH_CMD_G_START_SWITCH,
+    KSZ8863_ETH_CMD_S_FLUSH_MAC_DYN,
+    KSZ8863_ETH_CMD_S_RX_EN,
+    KSZ8863_ETH_CMD_G_RX_EN,
+    KSZ8863_ETH_CMD_S_TX_EN,
+    KSZ8863_ETH_CMD_G_TX_EN,
+    KSZ8863_ETH_CMD_S_LEARN_DIS,
+    KSZ8863_ETH_CMD_G_LEARN_DIS,
+    KSZ8863_ETH_CMD_S_MAC_STA_TBL,
+    KSZ8863_ETH_CMD_G_MAC_STA_TBL,
+    KSZ8863_ETH_CMD_G_MAC_DYN_TBL,
+    KSZ8863_ETH_CMD_S_TAIL_TAG,
+    KSZ8863_ETH_CMD_G_TAIL_TAG,
+    KSZ8863_ETH_CMD_G_PORT_NUM,
+} ksz8863_eth_io_cmd_t;
+
+typedef struct {
+    uint16_t start_entry;
+    uint16_t etries_num;
+    union {
+        ksz8863_dyn_mac_table_t *dyn_tbls;
+        ksz8863_sta_mac_table_t *sta_tbls;
+    };
+} ksz8863_mac_tbl_info_t;
+
+/**
+ * @brief Software reset of KSZ8863
+ *
+ * @note: Since since multiple MAC/PHY instances exist due to fact that the device has multiple ports, the reset is not
+ * called from MAC/PHY but needs to be called separately to be sure, that is called only once and at right time.
+ * Otherwise it could reset other already initalized instance.
+ *
+ * @param port_eth_handle handle of Ethernet driver
+ * @return esp_err_t
+ *          ESP_OK - when successful
+ */
+esp_err_t ksz8863_sw_reset(esp_eth_handle_t port_eth_handle);
+
+/**
+ * @brief Hardware reset of KSZ8863
+ *
+ * @note: Since since multiple MAC/PHY instances exist due to fact that the device has multiple ports, the reset is not
+ * called from MAC/PHY but needs to be called separately to be sure, that is called only once and at right time.
+ * Otherwise it could reset other already initalized instance.
+ *
+ * @param reset_gpio_num GPIO pin number associated with KSZ8863 reset pin
+ * @return esp_err_t
+ *          ESP_OK - always
+ */
+esp_err_t ksz8863_hw_reset(int reset_gpio_num);
+
+/**
+ * @brief Configures REFCLKO_3 Output to be connected to REFCLKI_3 internally (looped-back).
+ *
+ * @param port_eth_handle handle of KSZ8863 non-Host (P1/P2) port Ethernet driver
+ * @param rmii_internal_clk true when internal P3 RMII REFCLK loopback to be configured
+ * @return esp_err_t
+ *          ESP_OK - when registry configuration is successful
+ */
+esp_err_t ksz8863_p3_rmii_internal_clk(esp_eth_handle_t port_eth_handle, bool rmii_internal_clk);
+
+/**
+ * @brief Configures invertion of P3 RMII REFCKL
+ *
+ * @param port_eth_handle handle of Ethernet driver
+ * @param rmii_clk_invert true when to invert invert P3 RMII REFCKL
+ * @return esp_err_t
+ *          ESP_OK - when registry configuration is successful
+ */
+esp_err_t ksz8863_p3_rmii_clk_invert(esp_eth_handle_t port_eth_handle, bool rmii_clk_invert);
+
+/**
+ * @brief Registers KSZ8863 port Ethernet driver handle and associates it with port number. This information is
+ * later used by `ksz8863_eth_tail_tag_port_forward` to decide where to forward frame received at Host (P3) port.
+ *
+ * @param port_eth_handle handle of KSZ8863 non-Host (P1/P2) port Ethernet driver
+ * @param port_num port number
+ * @return esp_err_t
+ *          ESP_OK - when port info successfully registered
+ *          ESP_ERR_NO_MEM - when not enough memory to store port information
+ */
+esp_err_t ksz8863_register_tail_tag_port(esp_eth_handle_t port_eth_handle, int32_t port_num);
+
+/**
+ * @brief Forwards received frames on Host Ethernet interface to Port Ethernet interfaces based on Tail Tagging.
+ *
+ * @note: this functions is callback to be registered as `stack_input` of Host Ethernet interface by `esp_eth_update_input_path`.
+ *
+ * @param eth_handle handle of KSZ8863 Host port Ethernet driver
+ * @param buffer received frame
+ * @param length length of received frame
+ * @param priv private info
+ * @return esp_err_t
+ *          ESP_OK - always
+ */
+esp_err_t ksz8863_eth_tail_tag_port_forward(esp_eth_handle_t eth_handle, uint8_t *buffer, uint32_t length, void *priv);
+
+/**
+ * @brief Registers Host Ethernet interface handle so Port Ethernet interfaces could transmit via it.
+ *
+ * @param host_eth_handle handle of KSZ8863 Host port Ethernet driver
+ * @return esp_err_t
+ *          ESP_OK - when successfully registered
+ *          ESP_ERR_INVALID_STATE - when Host Ethernet handle is not initialized
+ */
+esp_err_t ksz8863_register_host_eth_hndl(esp_eth_handle_t host_eth_handle);
+
+/**
+ * @brief Used by Port Ethernet interfaces to transmit via Host Ethernet interface (which is data gateway to KSZ8863).
+ * The Host Ethernet interface needs to be registered first to be able to use this function.
+ *
+ * @note This function is intended to be only used internally by the driver.
+ *
+ * @param buf frame to be transmitted
+ * @param length frame's length
+ * @param tail_tag Tail Tag number
+ * @return esp_err_t
+ *          ESP_OK - when success
+ *          ESP_ERR_INVALID_STATE - when Host Ethernet interface has not been registered yet
+ */
+esp_err_t ksz8863_eth_transmit_via_host(void *buf, size_t length, uint8_t tail_tag);
+
+/**
+ * @brief Transmit frame via Host Ethernet interface with Tail Tag equal to 0, i.e. normal MAC table lookup in KSZ8863.
+ *
+ * @param host_eth_handle handle of KSZ8863 Host port Ethernet driver
+ * @param buf frame to be transmitted
+ * @param length frame's length
+ * @return esp_err_t
+ *          ESP_OK - when success
+ *          ESP_ERR_INVALID_ARG - when invalid input parameter
+ */
+esp_err_t ksz8863_eth_transmit_normal_lookup(esp_eth_handle_t host_eth_handle, void *buf, size_t length);
+
+#ifdef __cplusplus
+}
+#endif
+
+================================================================================
+FILE: include/esp_eth_mac_ksz8863.h
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include "esp_eth_com.h"
+#include "esp_eth_mac.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    KSZ8863_SWITCH_MODE,
+    KSZ8863_PORT_MODE
+} pmac_ksz8863_mode_t;
+
+typedef struct {
+    int port_num;
+    pmac_ksz8863_mode_t pmac_mode;
+} ksz8863_eth_mac_config_t;
+
+/**
+ * @brief Create a MAC instance of KSZ8863
+ *
+ * @param ksz8863_config KSZ8863 specific MAC configuration options
+ * @param config ESP-IDF standard MAC configuration options
+ * @return esp_eth_mac_t*
+ *          instance: create MAC instance successfully
+ *          NULL: create MAC instance failed because some error occurred
+ */
+esp_eth_mac_t *esp_eth_mac_new_ksz8863(const ksz8863_eth_mac_config_t *ksz8863_config, const eth_mac_config_t *config);
+
+#ifdef __cplusplus
+}
+#endif
+
+================================================================================
+FILE: include/esp_eth_netif_glue_ksz8863.h
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include "esp_netif.h"
+#include "esp_eth_driver.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * @brief Helper macro to init KSZ8863 switch netif glue configuration structure
+ *
+ */
+#define KSZ8863_DEFAULT_NETIF_GLUE_CONFIG(host_eth, p1_eth, p2_eth)  \
+    {                                                                \
+        .host_eth_hdl = host_eth,                                    \
+        .p1_eth_hndl = p1_eth,                                       \
+        .p2_eth_hndl = p2_eth,                                       \
+    }                                                                \
+
+/**
+ * @brief Handle of KSZ8863 switch netif glue - an intermediate layer between netif and switch host port Ethernet driver
+ *
+ */
+typedef void *ksz8863_esp_eth_netif_glue_handle_t;
+
+typedef struct {
+    esp_eth_handle_t host_eth_hdl;
+    esp_eth_handle_t p1_eth_hndl;
+    esp_eth_handle_t p2_eth_hndl;
+} ksz8863_esp_eth_netif_glue_config_t;
+
+/**
+ * @brief Create a KSZ8863 switch netif glue for Host Ethernet driver
+ * @note switch netif glue is used to configure io host driver port forwarding and to attach Host driver to TCP/IP netif
+ *
+ * @param config KSZ8863 switch netif glue configuration
+ * @return glue object, which inherits esp_netif_driver_base_t
+ */
+ksz8863_esp_eth_netif_glue_handle_t ksz8863_esp_eth_new_netif_glue_switch(ksz8863_esp_eth_netif_glue_config_t *config);
+
+/**
+ * @brief Delete netif glue of Ethernet driver
+ *
+ * @param sw_esp_netif_glue netif glue
+ * @return -ESP_OK: delete netif glue successfully
+ */
+esp_err_t ksz8863_esp_eth_del_netif_glue_switch(ksz8863_esp_eth_netif_glue_handle_t esp_netif_glue);
+
+#ifdef __cplusplus
+}
+#endif
+
+================================================================================
+FILE: include/esp_eth_phy_ksz8863.h
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2019-2021 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include "esp_eth_com.h"
+#include "esp_eth_phy.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// TODO: function description
+/**
+ * @brief
+ *
+ * @param config
+ * @return esp_eth_phy_t*
+ */
+esp_eth_phy_t *esp_eth_phy_new_ksz8863(const eth_phy_config_t *config);
+
+#ifdef __cplusplus
+}
+#endif
+
+================================================================================
+FILE: include/ksz8863.h
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2021-2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * SPDX-FileContributor: 2021 Benoît Roehr
+ */
+#pragma once
+
+#include "stdint.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*---------- KSZ8863 DEFINITIONS -----------*/
+#define KSZ8863_PORT1_ADDR_OFFSET (0x0)
+#define KSZ8863_PORT2_ADDR_OFFSET (0x10)
+#define KSZ8863_PORT3_ADDR_OFFSET (0x20)
+
+#define KSZ8863_TO_PORT1 (1 << 0)
+#define KSZ8863_TO_PORT2 (1 << 1)
+#define KSZ8863_TO_PORT3 (1 << 2)
+
+/**
+ * @brief Register 0 (0x00): Chip ID0
+ *
+ */
+typedef union {
+    struct {
+        uint32_t family_id : 8;    /*!< Chip family */
+    };
+    uint32_t val;
+} ksz8863_chipid0_reg_t;
+#define KSZ8863_CHIPID0_REG_ADDR (0x00)
+
+/**
+ * @brief Register 1 (0x01): Chip ID1/Start Switch
+ *
+ */
+typedef union {
+    struct {
+        uint32_t start_switch : 1; /*!< Start the switch*/
+        uint32_t revision_id : 3;  /*!< Revision ID */
+        uint32_t chip_id : 4;      /*!< Chip ID (0x3 is assigned to M series) */
+    };
+    uint32_t val;
+} ksz8863_chipid1_reg_t;
+#define KSZ8863_CHIPID1_REG_ADDR (0x01)
+
+/**
+ * @brief Register 2 (0x02): Global Control 0
+ *
+ */
+typedef union {
+    struct {
+        uint32_t reserved_0_3 : 3;         /*!< Reserved */
+        uint32_t pass_flow_ctrl : 1;       /*!< Pass Flow Control Packets*/
+        uint32_t flush_sta_mac_tbl : 1;    /*!< Flush static MAC table for spanning tree application*/
+        uint32_t flush_dyn_mac_tbl : 1;    /*!< Flush dynamic MAC table for spanning tree application*/
+        uint32_t reserved_6 : 1;           /*!< Reserved */
+        uint32_t new_backoff_en : 1;       /*!< Enable New back-off algorithm designed for UNH */
+    };
+    uint32_t val;
+} ksz8863_gcr0_reg_t;
+#define KSZ8863_GCR0_ADDR (0x02)
+
+/**
+ * @brief Register 3 (0x03): Global Control 1
+ *
+ */
+typedef union {
+    struct {
+        uint32_t aggr_backoff_en : 1;    /*!< Aggressive Back-Off Enable */
+        uint32_t fast_age_en : 1;        /*!< Fast Age Enable */
+        uint32_t aging_en : 1;           /*!< Aging Enable */
+        uint32_t check_len : 1;          /*!< Frame Length Field Check */
+        uint32_t rx_flow_ctrl_en : 1;    /*!< IEEE 802.3x Receive Direction Flow Control Enable*/
+        uint32_t tx_flow_ctrl_en : 1;    /*!< IEEE 802.3x Transmit Direction Flow Control Enable*/
+        uint32_t tail_tag_en : 1;        /*!< Port 3 Tail Tag Mode Enable */
+        uint32_t pass_all : 1;           /*!< Pass All Frames */
+    };
+    uint32_t val;
+} ksz8863_gcr1_reg_t;
+#define KSZ8863_GCR1_ADDR (0x03)
+
+/**
+ * @brief Register 4 (0x04): Global Control 2
+ *
+ */
+typedef union {
+    struct {
+        uint32_t reserved_0 : 1;                /*!< Reserved */
+        uint32_t legal_len_check_en : 1;        /*!< Legal Maximum Packet Size Check Enable */
+        uint32_t huge_packet_support : 1;       /*!< Huge Packet Support */
+        uint32_t no_exc_collision_drop : 1;     /*!< No Excessive Collision Drop */
+        uint32_t fair_flow_ctrl_mode : 1;       /*!< Flow Control and Back Pressure Fair Mode*/
+        uint32_t back_pressure_mode : 1;        /*!< Back Pressure Mode */
+        uint32_t multicast_storm_dis : 1;       /*!< Multicast Storm Protection Disable */
+        uint32_t unicast_vlan_boundary : 1;     /*!< Unicast Port-VLAN Mismatch Discard */
+    };
+    uint32_t val;
+} ksz8863_gcr2_reg_t;
+#define KSZ8863_GCR2_ADDR (0x04)
+
+/**
+ * @brief Register 5 (0x05): Global Control 3
+ *
+ */
+typedef union {
+    struct {
+        uint32_t sniff_mode_sel : 1;         /*!< Sniff Mode Select */
+        uint32_t reserved_1_2 : 2;           /*!< Reserved */
+        uint32_t weigh_fair_queue_en : 1;    /*!< Weighted Fair Queue Enable*/
+        uint32_t reserved_4_5 : 2;           /*!< Reserved */
+        uint32_t igmp_snoop_en : 1;          /*!< IGMP Snoop Enable on Switch MII Interface*/
+        uint32_t vlan_en : 1;                /*!< 802.1Q VLAN Enable*/
+    };
+    uint32_t val;
+} ksz8863_gcr3_reg_t;
+#define KSZ8863_GCR3_ADDR (0x05)
+
+/**
+ * @brief Register 6 (0x06): Global Control 4
+ *
+ */
+typedef union {
+    struct {
+        uint32_t brdcast_storm_rate_8_10 : 3;  /*!< Broadcast Storm Protection Rate Bit [10:8] */
+        uint32_t replace_null_vid : 1;         /*!< Null VID Replacement*/
+        uint32_t switch_10base_t : 1;          /*!< Switch MII 10BT */
+        uint32_t switch_flow_ctrl_en : 1;      /*!< Switch MII Flow Control Enable*/
+        uint32_t switch_half_duplex : 1;       /*!< Switch MII HalfDuplex Mode */
+        uint32_t reserved_7 : 1;               /*!< Reserved */
+    };
+    uint32_t val;
+} ksz8863_gcr4_reg_t;
+#define KSZ8863_GCR4_ADDR (0x06)
+
+/**
+ * @brief Register 7 (0x07): Global Control 5
+ *
+ */
+typedef union {
+    struct {
+        uint32_t brdcast_storm_rate_0_7 : 8;  /*!< Broadcast Storm Protection Rate Bit [7:0] */
+    };
+    uint32_t val;
+} ksz8863_gcr5_reg_t;
+#define KSZ8863_GCR5_ADDR (0x07)
+
+/**
+ * @brief Register 8 (0x08): Global Control 6
+ *
+ */
+typedef union {
+    struct {
+        uint32_t factory_test : 8; /*!< Factory Testing (0x00) */
+    };
+    uint32_t val;
+} ksz8863_gcr6_reg_t;
+#define KSZ8863_GCR6_ADDR (0x08)
+
+/**
+ * @brief Register 9 (0x09): Global Control 7
+ *
+ */
+typedef union {
+    struct {
+        uint32_t factory_test : 8; /*!< Factory Testing (0x24) */
+    };
+    uint32_t val;
+} ksz8863_gcr7_reg_t;
+#define KSZ8863_GCR7_ADDR (0x09)
+
+/**
+ * @brief Register 10 (0x0A): Global Control 8
+ *
+ */
+typedef union {
+    struct {
+        uint32_t factory_test : 8; /*!< Factory Testing (0x35) */
+    };
+    uint32_t val;
+} ksz8863_gcr8_reg_t;
+#define KSZ8863_GCR8_ADDR (0x0A)
+
+/**
+ * @brief Register 11 (0x0B): Global Control 9
+ *
+ */
+typedef union {
+    struct {
+        uint32_t reserved_0_5 : 6;    /*!< Reserved */
+        uint32_t cpu_if_clk_sel : 2;  /*!< CPU interface Clock Selection*/
+    };
+    uint32_t val;
+} ksz8863_gcr9_reg_t;
+#define KSZ8863_GCR9_ADDR (0x0B)
+
+#define KSZ8863_SPI_CLK_125_MHZ   (0x02)
+#define KSZ8863_SPI_CLK_62_5_MHZ  (0x01)
+#define KSZ8863_SPI_CLK_31_25_MHZ (0x00)
+
+/**
+ * @brief Register 12 (0x0C): Global Control 10
+ *
+ */
+typedef union {
+    struct {
+        uint32_t tag_0x0 : 2; /*!< Frame priority when IEEE 802.1p mapping Tag has 0x0 */
+        uint32_t tag_0x1 : 2; /*!< Frame priority when IEEE 802.1p mapping Tag has 0x1 */
+        uint32_t tag_0x2 : 2; /*!< Frame priority when IEEE 802.1p mapping Tag has 0x2 */
+        uint32_t tag_0x3 : 2; /*!< Frame priority when IEEE 802.1p mapping Tag has 0x3 */
+    };
+    uint32_t val;
+} ksz8863_gcr10_reg_t;
+#define KSZ8863_GCR10_ADDR (0x0C)
+
+/**
+ * @brief Register 13 (0x0D): Global Control 11
+ *
+ */
+typedef union {
+    struct {
+        uint32_t tag_0x4 : 2; /*!< Frame priority when IEEE 802.1p mapping Tag has 0x4 */
+        uint32_t tag_0x5 : 2; /*!< Frame priority when IEEE 802.1p mapping Tag has 0x5 */
+        uint32_t tag_0x6 : 2; /*!< Frame priority when IEEE 802.1p mapping Tag has 0x6 */
+        uint32_t tag_0x7 : 2; /*!< Frame priority when IEEE 802.1p mapping Tag has 0x7 */
+    };
+    uint32_t val;
+} ksz8863_gcr11_reg_t;
+#define KSZ8863_GCR11_ADDR (0x0D)
+
+/**
+ * @brief Register 14 (0x0E): Global Control 12
+ *
+ */
+typedef union {
+    struct {
+        uint32_t unknown_da_to_port : 3;     /*!< Unknown Packet Default Port */
+        uint32_t reserved_3_5 : 3;           /*!< Reserved */
+        uint32_t drive_strength : 1;         /*!< Drive Strength of I/O Pad */
+        uint32_t unknown_da_to_port_en : 1;  /*!< Unknown Packet Default Port Enable */
+    };
+    uint32_t val;
+} ksz8863_gcr12_reg_t;
+#define KSZ8863_GCR12_ADDR (0x0E)
+
+/**
+ * @brief Register 15 (0x0F): Global Control 13
+ *
+ */
+typedef union {
+    struct {
+        uint32_t reserved_0_2 : 3;    /*!< Reserved */
+        uint32_t phy_addr : 5;        /*!< PHY Address */
+    };
+    uint32_t val;
+} ksz8863_gcr13_reg_t;
+#define KSZ8863_GCR13_ADDR (0x0F)
+
+/**
+ * @brief Register 16/32/48: Port x Control 0
+ *
+ */
+typedef union {
+    struct {
+        uint32_t txq_split_en : 1;           /*!< TXQ Split Enable */
+        uint32_t remove_tag : 1;             /*!< Tag Removal */
+        uint32_t insert_tag : 1;             /*!< Tag Insertion */
+        uint32_t port_based_priority : 2;    /*!< Port-based Priority Classification */
+        uint32_t priority_802_1p_en : 1;     /*!< 802.1p Priority Classification Enable */
+        uint32_t priority_diffserv_en : 1;   /*!< DiffServ Priority Classification Enable */
+        uint32_t broadcast_storm_en : 1;     /*!< Broadcast Storm Protection Enable*/
+    };
+    uint32_t val;
+} ksz8863_pcr0_reg_t;
+#define KSZ8863_PCR0_BASE_ADDR (0x10)
+#define KSZ8863_P1CR0_ADDR (0x10)
+#define KSZ8863_P2CR0_ADDR (0x20)
+#define KSZ8863_P3CR0_ADDR (0x30)
+
+/**
+ * @brief Register 17/33/49: Port x Control 1
+ *
+ */
+typedef union {
+    struct {
+        uint32_t port_vlan_membership : 3;   /*!< Port VLAN Membership */
+        uint32_t user_priority_ceiling : 1;  /*!< User Priority Ceiling */
+        uint32_t double_tag : 1;             /*!< Double Tag */
+        uint32_t tx_sniff : 1;               /*!< Transmit Sniff */
+        uint32_t rx_sniff : 1;               /*!< Receive Sniff */
+        uint32_t sniff_port : 1;             /*!< Sniffer Port */
+    };
+    uint32_t val;
+} ksz8863_pcr1_reg_t;
+#define KSZ8863_PCR1_BASE_ADDR (0x11)
+#define KSZ8863_P1CR1_ADDR (0x11)
+#define KSZ8863_P2CR1_ADDR (0x21)
+#define KSZ8863_P3CR1_ADDR (0x21)
+
+/**
+ * @brief Register 18/34/50: Port x Control 2
+ *
+ */
+typedef union {
+    struct {
+        uint32_t learn_dis : 1;             /*!< Learning Disable */
+        uint32_t rx_en : 1;                 /*!< Receive Enable */
+        uint32_t tx_en : 1;                 /*!< Transmit Enable */
+        uint32_t back_pressure_en : 1;      /*!< Back Pressure Enable */
+        uint32_t force_flow_ctrl : 1;       /*!< Force Flow Control */
+        uint32_t discard_non_pvid : 1;      /*!< Discard non-PVID Packets */
+        uint32_t ingres_VLAN_filter : 1;    /*!< Ingress VLAN Filtering */
+        uint32_t tx_2_queues_split_en : 1;  /*!< Enable 2 Queue Split of Tx Queue */
+    };
+    uint32_t val;
+} ksz8863_pcr2_reg_t;
+#define KSZ8863_PCR2_BASE_ADDR (0x12)
+#define KSZ8863_P1CR2_ADDR (0x12)
+#define KSZ8863_P2CR2_ADDR (0x22)
+#define KSZ8863_P3CR2_ADDR (0x32)
+
+/**
+ * @brief Register 19/35/51: Port x Control 3
+ *
+ */
+typedef union {
+    struct {
+        uint32_t default_tag_15_8 : 8; /*!< Port Default Tag [15:8] */
+    };
+    uint32_t val;
+} ksz8863_pcr3_reg_t;
+#define KSZ8863_PCR3_BASE_ADDR (0x13)
+#define KSZ8863_P1CR3_ADDR (0x13)
+#define KSZ8863_P2CR3_ADDR (0x23)
+#define KSZ8863_P3CR3_ADDR (0x33)
+
+/**
+ * @brief Register 20/36/52: Port x Control 4
+ *
+ */
+typedef union {
+    struct {
+        uint32_t default_tag_7_0 : 8; /*!< Port Default Tag [7:0] */
+    };
+    uint32_t val;
+} ksz8863_pcr4_reg_t;
+#define KSZ8863_PCR4_BASE_ADDR (0x14)
+#define KSZ8863_P1CR4_ADDR (0x14)
+#define KSZ8863_P2CR4_ADDR (0x24)
+#define KSZ8863_P3CR4_ADDR (0x34)
+
+/**
+ * @brief Register 21/37/53: Port x Control 5
+ *
+ */
+typedef union {
+    struct {
+        uint32_t count_pre : 1;            /*!< Count Preamble bytes*/
+        uint32_t count_ifg : 1;            /*!< Count IFG bytes */
+        uint32_t limit_mode : 2;           /*!< Ingress Limit Mode */
+        uint32_t drop_tagged_frame : 1;    /*!< Drop Ingress Tagged Frame */
+        uint32_t filter_maca2_en : 1;      /*!< Self-Address Filtering Enable MACA2 (not for P3) */
+        uint32_t filter_maca1_en : 1;      /*!< Self-Address Filtering Enable MACA1 (not for P3) */
+        uint32_t port3_mii_mode : 1;       /*!< Port 3 MII Mode Selection (should be set to 1 for P1/not applicable for RMII) */
+    };
+    uint32_t val;
+} ksz8863_pcr5_reg_t;
+#define KSZ8863_PCR5_BASE_ADDR (0x15)
+#define KSZ8863_P1CR5_ADDR (0x15)
+#define KSZ8863_P2CR5_ADDR (0x25)
+#define KSZ8863_P3CR5_ADDR (0x35)
+
+/**
+ * @brief Register 22/38/54 [6:0]: Port x Q0 Ingress Data Rate Limit
+ *
+ */
+typedef union {
+    struct {
+        uint32_t q0_in_rate_limit : 7;      /*!< Q0 Ingress Data Rate Limit */
+        uint32_t rmii_reflck_invert : 1;    /*!< RMII REFCLK Invert (Port 3 only) */
+    };
+    uint32_t val;
+} ksz8863_idrlq0_reg_t;
+#define KSZ8863_IDRLQ0_BASE_ADDR (0x16)
+#define KSZ8863_P1IDRLQ0_ADDR (0x16)
+#define KSZ8863_P2IDRLQ0_ADDR (0x26)
+#define KSZ8863_P3IDRLQ0_ADDR (0x36)
+
+/**
+ * @brief Register 23/39/55 [6:0]: Port x Q1 Ingress Data Rate Limit
+ *
+ */
+typedef union {
+    struct {
+        uint32_t q1_in_rate_limit : 7;    /*!< Q1 Ingress Data Rate Limit */
+        uint32_t reserved_7 : 1;          /*!< Reserved */
+    };
+    uint32_t val;
+} ksz8863_idrlq1_reg_t;
+#define KSZ8863_IDRLQ1_BASE_ADDR (0x17)
+#define KSZ8863_P1IDRLQ1_ADDR (0x17)
+#define KSZ8863_P2IDRLQ1_ADDR (0x27)
+#define KSZ8863_P3IDRLQ1_ADDR (0x37)
+
+/**
+ * @brief Register 24/40/56 [6:0]: Port x Q2 Ingress Data Rate Limit
+ *
+ */
+typedef union {
+    struct {
+        uint32_t q2_in_rate_limit : 7;    /*!< Q2 Ingress Data Rate Limit */
+        uint32_t reserved_7 : 1;          /*!< Reserved */
+    };
+    uint32_t val;
+} ksz8863_idrlq2_reg_t;
+#define KSZ8863_IDRLQ2_BASE_ADDR (0x18)
+#define KSZ8863_P1IDRLQ2_ADDR (0x18)
+#define KSZ8863_P2IDRLQ2_ADDR (0x28)
+#define KSZ8863_P3IDRLQ2_ADDR (0x38)
+
+/**
+ * @brief Register 25/41/57 [6:0]: Port x Q3 Ingress Data Rate Limit
+ *
+ */
+typedef union {
+    struct {
+        uint32_t q3_in_rate_limit : 7;    /*!< Q3 Ingress Data Rate Limit */
+        uint32_t reserved_7 : 1;          /*!< Reserved */
+    };
+    uint32_t val;
+} ksz8863_idrlq3_reg_t;
+#define KSZ8863_IDRLQ3_BASE_ADDR (0x19)
+#define KSZ8863_P1IDRLQ3_ADDR (0x19)
+#define KSZ8863_P2IDRLQ3_ADDR (0x29)
+#define KSZ8863_P3IDRLQ3_ADDR (0x39)
+
+/**
+ * @brief Register 26/42: Port 1/2 PHY Special Control/Status
+ *
+ */
+typedef union {
+    struct {
+        uint32_t vct_fault_count_8 : 1;   /*!< Vct_fault_count[8] */
+        uint32_t remote_loopback : 1;     /*!< Remote Loopback */
+        uint32_t reserved_2 : 1;          /*!< Reserved */
+        uint32_t force_link : 1;          /*!< Force link */
+        uint32_t vct_en : 1;              /*!< Enable cable diagnostic test */
+        uint32_t vct_result : 2;          /*!< Vct_result */
+        uint32_t vct_10M_short : 1;       /*!< Vct 10M Short */
+    };
+    uint16_t val;
+} ksz8863_scsr_reg_t;
+#define KSZ8863_SCSR_BASE_ADDR (0x1A)
+#define KSZ8863_P1SCSR_ADDR (0x1A)
+#define KSZ8863_P2SCSR_ADDR (0x2A)
+
+/**
+ * @brief Register 27/43: Port 1/2 LinkMD Result
+ *
+ */
+typedef union {
+    struct {
+        uint32_t vct_fault_count_0_7 : 8;    /*!< Vct_fault_count[7:0] */
+    };
+    uint16_t val;
+} ksz8863_lmdrr_reg_t;
+#define KSZ8863_LMDRR_BASE_ADDR (0x1B)
+#define KSZ8863_P1LMDRR_ADDR (0x1B)
+#define KSZ8863_P2LMDRR_ADDR (0x2B)
+
+/**
+ * @brief Register 28/44: Port 1/2 Control 12
+ *
+ */
+typedef union {
+    struct {
+        uint32_t advertise_10bt_halfdupx : 1;   /*!< Advertise 10BT HalfDuplex Capability */
+        uint32_t advertise_10bt_fulldupx : 1;   /*!< Advertise 10BT FullDuplex Capability */
+        uint32_t advertise_100bt_halfdupx : 1;  /*!< Advertise 100BT Half-Duplex Capability */
+        uint32_t advertise_100bt_fulldupx : 1;  /*!< Advertise 100BT Full-Duplex Capability */
+        uint32_t advertise_flow_ctrl : 1;       /*!< Advertise Flow Control Capability */
+        uint32_t force_full_duplex : 1;         /*!< Force Full Duplex */
+        uint32_t force_100bt : 1;               /*!< Force 100BT*/
+        uint32_t en_auto_nego : 1;              /*!< Auto Negotiation Enable */
+    };
+    uint32_t val;
+} ksz8863_pcr12_reg_t;
+#define KSZ8863_PCR12_BASE_ADDR (0x1C)
+#define KSZ8863_P1CR12_ADDR (0x1C)
+#define KSZ8863_P2CR12_ADDR (0x2C)
+
+/**
+ * @brief Register 29/45: Port 1/2 Control 13
+ *
+ */
+typedef union {
+    struct {
+        uint32_t loopback : 1;             /*!< Loopback */
+        uint32_t force_mdi : 1;            /*!< Force MDI */
+        uint32_t auto_mdi_mdi_x_dis : 1;   /*!< Disable Auto MDI/MDI-X */
+        uint32_t power_down : 1;           /*!< Power Down */
+        uint32_t far_end_fault_dis : 1;    /*!< Disable Far-End Fault */
+        uint32_t restart_auto_nego : 1;    /*!< Restart auto negotiation */
+        uint32_t tx_dis : 1;               /*!< Disable the port’s transmitter */
+        uint32_t led_off : 1;              /*!< LED Off */
+    };
+    uint32_t val;
+} ksz8863_pcr13_reg_t;
+#define KSZ8863_PCR13_BASE_ADDR (0x1D)
+#define KSZ8863_P1CR13_ADDR (0x1D)
+#define KSZ8863_P2CR13_ADDR (0x2D)
+
+/**
+ * @brief Register 30/46: Port 1/2 Status 0
+ *
+ */
+typedef union {
+    struct {
+        uint32_t partner_10bt_halfdupx : 1;   /*!< Partner 10BT HalfDuplex Capability*/
+        uint32_t partner_10bt_fulldupx : 1;   /*!< Partner 10BT FullDuplex Capability */
+        uint32_t partner_100bt_halfdupx : 1;  /*!< Partner 100BT HalfDuplex Capability */
+        uint32_t partner_100bt_fulldupx : 1;  /*!< Partner 100BT FullDuplex Capability */
+        uint32_t partner_flow_control : 1;    /*!< Partner Flow Control Capability */
+        uint32_t link_good : 1;               /*!< Link Good */
+        uint32_t auto_nego_done : 1;          /*!< AN Done = auto-negotiation completed */
+        uint32_t mdi_x_status : 1;            /*!< MDI-X Status */
+    };
+    uint32_t val;
+} ksz8863_psr0_reg_t;
+#define KSZ8863_PSR0_BASE_ADDR (0x1E)
+#define KSZ8863_P1SR0_ADDR (0x1E)
+#define KSZ8863_P2SR0_ADDR (0x2E)
+
+/**
+ * @brief Register 31/47/63: Port x Status 1
+ *
+ */
+typedef union {
+    struct {
+        uint32_t far_end_fault : 1;               /*!< Far-End Fault (applicable to port 1 only) */
+        uint32_t duplex : 1;                      /*!< Link Operation Duplex */
+        uint32_t speed : 1;                       /*!< Link Operation Speed */
+        uint32_t rx_flow_ctrl_en : 1;             /*!< Receive Flow Control Enable */
+        uint32_t tx_flow_ctrl_en : 1;             /*!< Transmit Flow Control Enable */
+        uint32_t pol_rvs : 1;                     /*!< polarity is reversed (not applicable to port3) */
+        uint32_t reserved_6 : 1;                  /*!< Reserved */
+        uint32_t hp_or_microchip_mdix_mode : 1;   /*!< HP Auto MDI/MDI-X mode (not applicable to port3) */
+    };
+    uint32_t val;
+} ksz8863_psr1_reg_t;
+#define KSZ8863_PSR1_BASE_ADDR (0x1F)
+#define KSZ8863_P1SR1_ADDR (0x1F)
+#define KSZ8863_P2SR1_ADDR (0x2F)
+#define KSZ8863_P3SR1_ADDR (0x3F)
+
+/**
+ * @brief Register 67 (0x43): Reset
+ *
+ */
+typedef union {
+    struct {
+        uint32_t pcs_reset : 1;      /*!< PCS Reset */
+        uint32_t reserved_1_3 : 3;   /*!< Reserved */
+        uint32_t sw_reset : 1;       /*!< Software Reset */
+    };
+    uint32_t val;
+} ksz8863_reset_reg_t;
+#define KSZ8863_RESET_ADDR (0x43)
+
+/**
+ * @brief Register 96-111 (0x60-0x6F): TOS Priority Control Register 0-15
+ *
+ */
+#define KSZ8863_TOS_PCR_BASE_ADDR (0x60)
+
+/**
+ * @brief Register 112-117 (0x70-0x75): MAC Address Register 0-5
+ *
+ */
+#define KSZ8863_MACAR_BASE_ADDR (0x70)
+
+/**
+ * @brief Register 118-120 (0x76-0x78): User Defined Register 1-3
+ *
+ */
+typedef uint8_t ksz8863_udr_reg_t;
+#define KSZ8863_UDR1_ADDR (0x76)
+#define KSZ8863_UDR2_ADDR (0x77)
+#define KSZ8863_UDR3_ADDR (0x78)
+
+/**
+ * @brief Register 121-122 (0x79-0x7A): Indirect Access Control 0-1
+ *
+ * @note This register structure is intended to be used in multibyte access. However, since ESP32
+ *       is little endian architecture, do not forget to swap bytes prior sending to serial bus.
+ *
+ */
+typedef union {
+    struct {
+        uint16_t addr : 10;         /*!< Indirect Address */
+        uint16_t table_sel : 2;     /*!< Table Select */
+        uint16_t read_write : 1;    /*!< Read High/Write Low */
+        uint16_t reserved : 3;      /*!< Reserved */
+    };
+    uint16_t val;
+} ksz8863_iacr0_1_reg_t;
+#define KSZ8863_IACR0_ADDR (0x79)
+#define KSZ8863_IACR1_ADDR (0x7A)
+
+#define KSZ8863_INDIR_ACCESS_READ (1)
+#define KSZ8863_INDIR_ACCESS_WRITE (0)
+typedef enum {
+    KSZ8863_STA_MAC_TABLE,
+    KSZ8863_VLAN_TABLE,
+    KSZ8863_DYN_MAC_TABLE,
+    KSZ8863_MIB_CNTRS
+} ksz8863_indir_access_tbls_t;
+
+/**
+ * @brief Register 123-131 (0x7B-0x83): Indirect Data Register 8-0
+ *
+ */
+#define KSZ8863_IDR8_ADDR (0x7B)
+#define KSZ8863_IDR7_ADDR (0x7C)
+#define KSZ8863_IDR6_ADDR (0x7D)
+#define KSZ8863_IDR5_ADDR (0x7E)
+#define KSZ8863_IDR4_ADDR (0x7F)
+#define KSZ8863_IDR3_ADDR (0x80)
+#define KSZ8863_IDR2_ADDR (0x81)
+#define KSZ8863_IDR1_ADDR (0x82)
+#define KSZ8863_IDR0_ADDR (0x83)
+#define KSZ8863_INDIR_DATA_MAX_SIZE (KSZ8863_IDR0_ADDR - KSZ8863_IDR8_ADDR + 1)
+
+/**
+ * @brief Register 147~142 (0x93~0x8E): Station Address 1 MACA1
+ *
+ */
+#define KSZ8863_MACA1_MSB_ADDR (0x93)
+#define KSZ8863_MACA1_LSB_ADDR (0x8E)
+
+/**
+ * @brief Register 153~148 (0x99~0x94): Station Address 2 MACA2
+ *
+ */
+#define KSZ8863_MACA2_MSB_ADDR (0x99)
+#define KSZ8863_MACA2_LSB_ADDR (0x94)
+
+/**
+ * @brief Register 198 (0xC6): Forward Invalid VID Frame and Host Mode
+ *
+ */
+typedef union {
+    struct {
+        uint32_t host_mode_if : 2;
+        uint32_t p1_rmii_clk : 1;
+        uint32_t p3_rmii_clk : 1;
+        uint32_t fwd_inv_vid_frame : 3;
+        uint32_t reserved_7 : 1;
+
+    };
+    uint32_t val;
+} ksz8863_fwdfrmhostm_reg_t;
+#define KSZ8863_FWDFRM_HOSTM_ADDR (0xC6)
+
+/**
+ * @brief Static MAC Address Table (8 entries)
+ *
+ */
+typedef union {
+    struct __attribute__((packed)) {
+        uint8_t mac_addr[6];      /*!< MAC Address */
+        uint16_t fwd_ports : 3;    /*!< Forwarding Ports */
+        uint16_t entry_val : 1;    /*!< Valid */
+        uint16_t override : 1;     /*!< Override port TX/RX Enable setting */
+        uint16_t use_fid : 1;      /*!< Use FID */
+        uint16_t fid : 4;          /*!< Filter VLAN ID */
+    };
+    uint8_t data[8];
+} ksz8863_sta_mac_table_t;
+#define KSZ8863_STA_MAC_TBL_MAX_ENTR (8)
+
+/**
+ * @brief Dynamic MAC Address Table (1K entries)
+ *
+ */
+typedef union {
+    struct __attribute__((packed)) {
+        uint8_t mac_addr[6];            /*!< MAC Address */
+        uint8_t fid : 4;                /*!< Filter VLAN ID */
+        uint8_t src_port : 2;           /*!< Source Port */
+        uint8_t ts : 2;                 /*!< Time Stamp */
+        uint16_t val_entries : 10;      /*!< Number of Valid Entries */
+        uint16_t mac_empty : 1;         /*!< MAC Empty (no valid entry in the table) */
+        uint16_t reserved : 4;          /*!< Reserved */
+        uint16_t data_not_ready : 1;    /*!< Data Not Ready */
+    };
+    uint8_t data[KSZ8863_INDIR_DATA_MAX_SIZE];
+} ksz8863_dyn_mac_table_t;
+#define KSZ8863_DYN_MAC_TBL_MAX_ENTR (0x3ff)
+
+#ifdef __cplusplus
+}
+#endif
+
+================================================================================
+FILE: include/ksz8863_ctrl.h
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2021-2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include "esp_err.h"
+#include "driver/i2c_master.h"
+#include "driver/spi_master.h"
+#include "esp_eth_driver.h" // for esp_eth_handle_t
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define KSZ8863_I2C_DEV_ADDR 0xBE
+
+typedef enum {
+    KSZ8863_I2C_MODE,
+    KSZ8863_SPI_MODE,
+    KSZ8863_SMI_MODE
+} ksz8863_intf_mode_t;
+
+typedef struct {
+    uint8_t dev_addr;
+    uint32_t scl_speed_hz;
+    i2c_port_num_t i2c_port;
+    i2c_master_bus_handle_t bus_handle;
+} ksz8863_ctrl_i2c_config_t;
+
+typedef struct {
+    spi_host_device_t host_id;
+    int32_t clock_speed_hz;
+    int32_t spics_io_num;
+} ksz8863_ctrl_spi_config_t;
+
+typedef struct {
+    ksz8863_intf_mode_t host_mode;
+    union {
+        ksz8863_ctrl_i2c_config_t *i2c_dev_config;
+        ksz8863_ctrl_spi_config_t *spi_dev_config;
+    };
+} ksz8863_ctrl_intf_config_t;
+
+/**
+ * @brief Initialize control interface
+ *
+ * @param config interface configuration configuration
+ * @return esp_err_t
+ *          ESP_OK - on success
+ *          ESP_ERR_NO_MEM - not enough memory to allocate internal infostructures
+ */
+esp_err_t ksz8863_ctrl_intf_init(ksz8863_ctrl_intf_config_t *config);
+
+/**
+ * @brief Read KSZ8863 register value
+ *
+ * @param eth_handle NA
+ * @param phy_addr NA
+ * @param phy_reg register address
+ * @param reg_value read register value
+ * @return esp_err_t
+ *          ESP_OK - on success
+ */
+esp_err_t ksz8863_phy_reg_read(esp_eth_handle_t eth_handle, uint32_t phy_addr, uint32_t phy_reg, uint32_t *reg_value);
+
+/**
+ * @brief Write KSZ8863 register value
+ *
+ * @param eth_handle NA
+ * @param phy_addr NA
+ * @param phy_reg register address
+ * @param reg_value register value to be written
+ * @return esp_err_t
+ *          ESP_OK - on success
+ */
+esp_err_t ksz8863_phy_reg_write(esp_eth_handle_t eth_handle, uint32_t phy_addr, uint32_t phy_reg, uint32_t reg_value);
+
+#ifdef __cplusplus
+}
+#endif
+
+================================================================================
+FILE: src/esp_eth_ksz8863.c
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <string.h>
+#include <stdlib.h>
+#include <sys/cdefs.h>
+#include <sys/queue.h>
+#include "esp_log.h"
+#include "esp_check.h"
+#include "driver/gpio.h"
+#include "esp_rom_gpio.h"
+
+#include "esp_eth_ksz8863.h"
+#include "ksz8863.h" // registers
+
+static const char *TAG = "ksz8863_eth";
+
+
+struct ksz8863_port_tbl_s {
+    esp_eth_handle_t eth_handle;
+    int32_t port_num;
+    SLIST_ENTRY(ksz8863_port_tbl_s) next;
+};
+
+static SLIST_HEAD(slisthead, ksz8863_port_tbl_s) s_port_tbls_head;
+static esp_eth_handle_t s_host_eth_hndl = NULL;
+
+/* ----------------- Functions to control receive/transmit flow ------------------ */
+
+esp_err_t ksz8863_register_tail_tag_port(esp_eth_handle_t port_eth_handle, int32_t port_num)
+{
+    esp_err_t ret = ESP_OK;
+    struct ksz8863_port_tbl_s *item = malloc(sizeof(struct ksz8863_port_tbl_s));
+    ESP_GOTO_ON_FALSE(item, ESP_ERR_NO_MEM, err, TAG, "no memory for Tail Tag port info");
+    item->eth_handle = port_eth_handle;
+    item->port_num = port_num;
+    SLIST_INSERT_HEAD(&s_port_tbls_head, item, next);
+
+err:
+    return ret;
+}
+
+esp_err_t ksz8863_unregister_tail_tag_port(esp_eth_handle_t port_eth_handle)
+{
+    struct ksz8863_port_tbl_s *item;
+    while (!SLIST_EMPTY(&s_port_tbls_head)) {
+        item = SLIST_FIRST(&s_port_tbls_head);
+        SLIST_REMOVE_HEAD(&s_port_tbls_head, next);
+        free(item);
+    }
+    return ESP_OK;
+}
+
+esp_err_t ksz8863_eth_tail_tag_port_forward(esp_eth_handle_t eth_handle, uint8_t *buffer, uint32_t length, void *priv)
+{
+    struct ksz8863_port_tbl_s *item;
+    SLIST_FOREACH(item, &s_port_tbls_head, next) {
+        if (item->port_num == buffer[length - 1]) {
+            esp_eth_mediator_t *eth = item->eth_handle;
+            eth->stack_input(eth, buffer, length - 1);
+            return ESP_OK;
+        }
+    }
+
+    free(buffer);
+    return ESP_OK;
+}
+
+esp_err_t ksz8863_register_host_eth_hndl(esp_eth_handle_t host_eth_handle)
+{
+    esp_err_t ret = ESP_OK;
+
+    ESP_GOTO_ON_FALSE(s_host_eth_hndl == NULL, ESP_ERR_INVALID_STATE, err, TAG, "host Ethernet handle has been already registered");
+    s_host_eth_hndl = host_eth_handle;
+err:
+    return ret;
+}
+
+// TODO: is some other clean-up needed?
+esp_err_t ksz8863_unregister_host_eth_hndl(void)
+{
+    esp_err_t ret = ESP_OK;
+    s_host_eth_hndl = NULL;
+    return ret;
+}
+
+static esp_err_t ksz8863_eth_transmit_tag(esp_eth_handle_t host_eth_handle, void *buf, size_t length, uint8_t tail_tag)
+{
+    esp_err_t ret = ESP_OK;
+    // Add padding bytes for frames shorter than 60 bytes since Tail tag needs to be placed at the end of the frame
+    if (length < ETH_HEADER_LEN + ETH_MIN_PAYLOAD_LEN) {
+        uint32_t tail_len = ETH_HEADER_LEN + ETH_MIN_PAYLOAD_LEN - length + 1;
+        uint8_t *buff_tail = calloc(1, tail_len);
+        ESP_GOTO_ON_FALSE(buff_tail, ESP_ERR_NO_MEM, err, TAG, "no memory");
+        buff_tail[tail_len - 1] = tail_tag;
+        ret = esp_eth_transmit_vargs(host_eth_handle, 2, buf, length, buff_tail, tail_len);
+        free(buff_tail);
+    } else {
+        ret = esp_eth_transmit_vargs(host_eth_handle, 2, buf, length, &tail_tag, 1);
+    }
+err:
+    return ret;
+}
+
+// Transmits with tail tag 0 (normal address lookup)
+esp_err_t ksz8863_eth_transmit_normal_lookup(esp_eth_handle_t host_eth_handle, void *buf, size_t length)
+{
+    esp_err_t ret = ESP_OK;
+
+    ESP_GOTO_ON_FALSE(buf, ESP_ERR_INVALID_ARG, err, TAG, "can't set buf to null");
+    ESP_GOTO_ON_FALSE(length, ESP_ERR_INVALID_ARG, err, TAG, "buf length can't be zero");
+    ESP_GOTO_ON_FALSE(host_eth_handle, ESP_ERR_INVALID_ARG, err, TAG, "ethernet driver handle can't be null");
+
+    ret = ksz8863_eth_transmit_tag(host_eth_handle, buf, length, 0);
+err:
+    return ret;
+}
+
+// this is abstraction function to not polute KSZ8863 MAC layer with Host Ethernet layer via which is needed to perform transmit
+esp_err_t ksz8863_eth_transmit_via_host(void *buf, size_t length, uint8_t tail_tag)
+{
+    esp_err_t ret = ESP_OK;
+    ESP_GOTO_ON_FALSE(s_host_eth_hndl, ESP_ERR_INVALID_STATE, err, TAG, "host Ethernet handle was not registered");
+    ret = ksz8863_eth_transmit_tag(s_host_eth_hndl, buf, length, tail_tag);
+err:
+    return ret;
+}
+
+/* ----------------- Functions to control KSZ8863 global behavior ------------------ */
+
+esp_err_t ksz8863_sw_reset(esp_eth_handle_t port_eth_handle)
+{
+    esp_err_t ret = ESP_OK;
+    esp_eth_mediator_t *eth = (esp_eth_mediator_t *)port_eth_handle;
+
+    ESP_LOGW(TAG, "SW reset resets all Global, MAC and PHY registers!");
+    ksz8863_reset_reg_t reset;
+    reset.sw_reset = 1;
+    reset.pcs_reset = 1; // Physical coding sublayer
+
+    ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_RESET_ADDR, reset.val), err, TAG, "write reset failed");
+    //TODO: same timeout and check the reset was performed??
+    return ESP_OK;
+err:
+    return ret;
+}
+
+esp_err_t ksz8863_hw_reset(int reset_gpio_num)
+{
+    if (reset_gpio_num >= 0) {
+        esp_rom_gpio_pad_select_gpio(reset_gpio_num);
+        gpio_set_direction(reset_gpio_num, GPIO_MODE_OUTPUT);
+        gpio_set_level(reset_gpio_num, 0);
+        esp_rom_delay_us(150); // insert little more than min input assert time
+        gpio_set_level(reset_gpio_num, 1);
+    }
+    return ESP_OK;
+}
+
+esp_err_t ksz8863_p3_rmii_internal_clk(esp_eth_handle_t port_eth_handle, bool rmii_internal_clk)
+{
+    esp_err_t ret = ESP_OK;
+    esp_eth_mediator_t *eth = (esp_eth_mediator_t *)port_eth_handle;
+
+    // Set P3 RMII Clock as Internal
+    ksz8863_fwdfrmhostm_reg_t mode;
+    ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_FWDFRM_HOSTM_ADDR, &(mode.val)), err, TAG, "read FWDFRM_HOSTM failed");
+    mode.p3_rmii_clk = rmii_internal_clk;
+    ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_FWDFRM_HOSTM_ADDR, mode.val), err, TAG, "write FWDFRM_HOSTM failed");
+
+err:
+    return ret;
+}
+
+esp_err_t ksz8863_p3_rmii_clk_invert(esp_eth_handle_t port_eth_handle, bool rmii_clk_invert)
+{
+    esp_err_t ret = ESP_OK;
+    esp_eth_mediator_t *eth = (esp_eth_mediator_t *)port_eth_handle;
+
+    ksz8863_idrlq0_reg_t idrlq0;
+    ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_P3IDRLQ0_ADDR, &(idrlq0.val)), err, TAG, "read P3IDRLQ0 failed");
+    idrlq0.rmii_reflck_invert = rmii_clk_invert;
+    ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_P3IDRLQ0_ADDR, idrlq0.val), err, TAG, "write P3IDRLQ0 failed");
+
+err:
+    return ret;
+}
+
+================================================================================
+FILE: src/esp_eth_netif_glue_ksz8863.c
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include <stdlib.h>
+#include <inttypes.h>
+#include "esp_eth_netif_glue_ksz8863.h"
+#include "esp_event.h"
+#include "esp_log.h"
+#include "esp_check.h"
+#include "esp_eth_ksz8863.h"
+#include "esp_vfs_l2tap.h"
+
+const static char *TAG = "ksz8863_switch_netif_glue";
+
+typedef struct ksz8863_esp_eth_netif_glue_switch_t ksz8863_esp_eth_netif_glue_switch_t;
+
+struct ksz8863_esp_eth_netif_glue_switch_t {
+    esp_netif_driver_base_t base;
+    esp_eth_handle_t host_eth_driver;
+    esp_netif_t *p1_esp_netif;
+    esp_netif_t *p2_esp_netif;
+    esp_eth_handle_t p1_eth_driver;
+    esp_eth_handle_t p2_eth_driver;
+    esp_event_handler_instance_t start_ctx_handler;
+    esp_event_handler_instance_t stop_ctx_handler;
+    esp_event_handler_instance_t connect_ctx_handler;
+    esp_event_handler_instance_t disconnect_ctx_handler;
+    esp_event_handler_instance_t get_ip_ctx_handler;
+};
+
+static esp_err_t ksz88863_eth_input_to_netif(esp_eth_handle_t eth_handle, uint8_t *buffer, uint32_t length, void *priv)
+{
+#if CONFIG_ESP_NETIF_L2_TAP
+    esp_err_t ret = ESP_OK;
+    ret = esp_vfs_l2tap_eth_filter(eth_handle, buffer, (size_t *)&length);
+    if (length == 0) {
+        return ret;
+    }
+#endif
+    return esp_netif_receive((esp_netif_t *)priv, buffer, length, NULL);
+}
+
+static void eth_host_l2_free(void *h, void *buffer)
+{
+    free(buffer);
+}
+
+static esp_err_t ksz8863_esp_eth_switch_post_attach(esp_netif_t *esp_netif, void *args)
+{
+    esp_err_t ret = ESP_OK;
+    uint8_t eth_mac[6];
+    ksz8863_esp_eth_netif_glue_switch_t *esp_netif_switch_glue = (ksz8863_esp_eth_netif_glue_switch_t *)args;
+    esp_netif_switch_glue->base.netif = esp_netif;
+
+    // Check if Tail tagging is enabled
+    bool tail_tag_en = false;
+    esp_eth_ioctl(esp_netif_switch_glue->p1_eth_driver, KSZ8863_ETH_CMD_G_TAIL_TAG, &tail_tag_en);
+    ESP_GOTO_ON_FALSE(tail_tag_en == true, ESP_ERR_INVALID_STATE, err, TAG, "Tail Tagging must be enabled");
+
+    // 1) Register ports which are to be forwarded from Host Ethernet to Port Ethernet interfaces (so to be accessible by L2 TAP)
+    // 2) Update input path of the Port Interfaces to forward traffic to IP Stack
+    if (esp_netif_switch_glue->p1_eth_driver) {
+        ksz8863_register_tail_tag_port(esp_netif_switch_glue->p1_eth_driver, 0);
+        esp_eth_update_input_path(esp_netif_switch_glue->p1_eth_driver, ksz88863_eth_input_to_netif, esp_netif);
+        ESP_LOGD(TAG, "port 1 registered for Tail Tag forwarding");
+    }
+    if (esp_netif_switch_glue->p2_eth_driver) {
+        ksz8863_register_tail_tag_port(esp_netif_switch_glue->p2_eth_driver, 1);
+        esp_eth_update_input_path(esp_netif_switch_glue->p2_eth_driver, ksz88863_eth_input_to_netif, esp_netif);
+        ESP_LOGD(TAG, "port 2 registered for Tail Tag forwarding");
+    }
+    // Host Ethernet input function forwards traffic to Port interfaces
+    esp_eth_update_input_path(esp_netif_switch_glue->host_eth_driver, ksz8863_eth_tail_tag_port_forward, NULL);
+
+    ESP_ERROR_CHECK(ksz8863_register_host_eth_hndl(esp_netif_switch_glue->host_eth_driver));
+
+    // set driver related config to esp-netif
+    esp_netif_driver_ifconfig_t driver_ifconfig = {
+        .handle =  esp_netif_switch_glue->host_eth_driver,
+        .transmit = ksz8863_eth_transmit_normal_lookup, // we want to transmit IP traffic with normal address lookup to KSZ (TatilTag = 0)
+        .driver_free_rx_buffer = eth_host_l2_free
+    };
+
+    ESP_ERROR_CHECK(esp_netif_set_driver_config(esp_netif, &driver_ifconfig));
+    esp_eth_ioctl(esp_netif_switch_glue->host_eth_driver, ETH_CMD_G_MAC_ADDR, eth_mac);
+    ESP_LOGI(TAG, "%02x:%02x:%02x:%02x:%02x:%02x", eth_mac[0], eth_mac[1],
+             eth_mac[2], eth_mac[3], eth_mac[4], eth_mac[5]);
+
+    esp_netif_set_mac(esp_netif, eth_mac);
+    ESP_LOGI(TAG, "switch interface attached to netif");
+
+err:
+    return ret;
+}
+
+static void eth_action_start(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    esp_eth_handle_t eth_handle = *(esp_eth_handle_t *)event_data;
+    ksz8863_esp_eth_netif_glue_switch_t *esp_netif_switch_glue = handler_args;
+    ESP_LOGD(TAG, "eth_action_start: %p, %p, %" PRIi32 ", %p, %p", esp_netif_switch_glue, base, event_id, event_data, *(esp_eth_handle_t *)event_data);
+    if (esp_netif_switch_glue->host_eth_driver == eth_handle) {
+        esp_netif_action_start(esp_netif_switch_glue->base.netif, base, event_id, event_data);
+    }
+}
+
+static void eth_action_stop(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    esp_eth_handle_t eth_handle = *(esp_eth_handle_t *)event_data;
+    ksz8863_esp_eth_netif_glue_switch_t *esp_netif_switch_glue = handler_args;
+    ESP_LOGD(TAG, "eth_action_stop: %p, %p, %" PRIi32 ", %p, %p", esp_netif_switch_glue, base, event_id, event_data, *(esp_eth_handle_t *)event_data);
+    if (esp_netif_switch_glue->host_eth_driver == eth_handle) {
+        esp_netif_action_stop(esp_netif_switch_glue->base.netif, base, event_id, event_data);
+    }
+}
+
+static void eth_action_connected(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    esp_eth_handle_t eth_handle = *(esp_eth_handle_t *)event_data;
+    ksz8863_esp_eth_netif_glue_switch_t *esp_netif_switch_glue = handler_args;
+    ESP_LOGD(TAG, "eth_action_connected: %p, %p, %" PRIi32 ", %p, %p", esp_netif_switch_glue, base, event_id, event_data, *(esp_eth_handle_t *)event_data);
+    if (esp_netif_switch_glue->host_eth_driver == eth_handle) {
+        esp_netif_action_connected(esp_netif_switch_glue->base.netif, base, event_id, event_data);
+    }
+}
+
+static void eth_action_disconnected(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    esp_eth_handle_t eth_handle = *(esp_eth_handle_t *)event_data;
+    ksz8863_esp_eth_netif_glue_switch_t *esp_netif_switch_glue = handler_args;
+    ESP_LOGD(TAG, "eth_action_disconnected: %p, %p, %" PRIi32 ", %p, %p", esp_netif_switch_glue, base, event_id, event_data, *(esp_eth_handle_t *)event_data);
+    if (esp_netif_switch_glue->host_eth_driver == eth_handle) {
+        esp_netif_action_disconnected(esp_netif_switch_glue->base.netif, base, event_id, event_data);
+    }
+}
+
+static void eth_action_got_ip(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
+{
+    ip_event_got_ip_t *ip_event = (ip_event_got_ip_t *)event_data;
+    ksz8863_esp_eth_netif_glue_switch_t *esp_netif_switch_glue = handler_args;
+    ESP_LOGD(TAG, "eth_action_got_ip: %p, %p, %" PRIi32 ", %p, %p", esp_netif_switch_glue, base, event_id, event_data, *(esp_eth_handle_t *)event_data);
+    if (esp_netif_switch_glue->base.netif == ip_event->esp_netif) {
+        esp_netif_action_got_ip(ip_event->esp_netif, base, event_id, event_data);
+    }
+}
+
+static esp_err_t esp_eth_clear_glue_instance_handlers(ksz8863_esp_eth_netif_glue_switch_t *eth_netif_glue)
+{
+    ESP_RETURN_ON_FALSE(eth_netif_glue, ESP_ERR_INVALID_ARG, TAG, "eth_netif_glue handle can't be null");
+
+    if (eth_netif_glue->start_ctx_handler) {
+        esp_event_handler_instance_unregister(ETH_EVENT, ETHERNET_EVENT_START, eth_netif_glue->start_ctx_handler);
+        eth_netif_glue->start_ctx_handler = NULL;
+    }
+
+    if (eth_netif_glue->stop_ctx_handler) {
+        esp_event_handler_instance_unregister(ETH_EVENT, ETHERNET_EVENT_STOP, eth_netif_glue->stop_ctx_handler);
+        eth_netif_glue->stop_ctx_handler = NULL;
+    }
+
+    if (eth_netif_glue->connect_ctx_handler) {
+        esp_event_handler_instance_unregister(ETH_EVENT, ETHERNET_EVENT_CONNECTED, eth_netif_glue->connect_ctx_handler);
+        eth_netif_glue->connect_ctx_handler = NULL;
+    }
+
+    if (eth_netif_glue->disconnect_ctx_handler) {
+        esp_event_handler_instance_unregister(ETH_EVENT, ETHERNET_EVENT_DISCONNECTED, eth_netif_glue->disconnect_ctx_handler);
+        eth_netif_glue->disconnect_ctx_handler = NULL;
+    }
+
+    if (eth_netif_glue->get_ip_ctx_handler) {
+        esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_ETH_GOT_IP, eth_netif_glue->get_ip_ctx_handler);
+        eth_netif_glue->get_ip_ctx_handler = NULL;
+    }
+
+    return ESP_OK;
+}
+
+static esp_err_t esp_eth_set_glue_instance_handlers(ksz8863_esp_eth_netif_glue_switch_t *eth_netif_glue)
+{
+    ESP_RETURN_ON_FALSE(eth_netif_glue, ESP_ERR_INVALID_ARG, TAG, "eth_netif_glue handle can't be null");
+
+    esp_err_t ret = esp_event_handler_instance_register(ETH_EVENT, ETHERNET_EVENT_START, eth_action_start, eth_netif_glue, &eth_netif_glue->start_ctx_handler);
+    if (ret != ESP_OK) {
+        goto fail;
+    }
+
+    ret = esp_event_handler_instance_register(ETH_EVENT, ETHERNET_EVENT_STOP, eth_action_stop, eth_netif_glue, &eth_netif_glue->stop_ctx_handler);
+    if (ret != ESP_OK) {
+        goto fail;
+    }
+
+    ret = esp_event_handler_instance_register(ETH_EVENT, ETHERNET_EVENT_CONNECTED, eth_action_connected, eth_netif_glue, &eth_netif_glue->connect_ctx_handler);
+    if (ret != ESP_OK) {
+        goto fail;
+    }
+
+    ret = esp_event_handler_instance_register(ETH_EVENT, ETHERNET_EVENT_DISCONNECTED, eth_action_disconnected, eth_netif_glue, &eth_netif_glue->disconnect_ctx_handler);
+    if (ret != ESP_OK) {
+        goto fail;
+    }
+
+    ret = esp_event_handler_instance_register(IP_EVENT, IP_EVENT_ETH_GOT_IP, eth_action_got_ip, eth_netif_glue, &eth_netif_glue->get_ip_ctx_handler);
+    if (ret != ESP_OK) {
+        goto fail;
+    }
+
+    return ESP_OK;
+
+fail:
+    esp_eth_clear_glue_instance_handlers(eth_netif_glue);
+    return ret;
+}
+
+ksz8863_esp_eth_netif_glue_handle_t ksz8863_esp_eth_new_netif_glue_switch(ksz8863_esp_eth_netif_glue_config_t *config)
+{
+    ksz8863_esp_eth_netif_glue_switch_t *esp_netif_switch_glue = calloc(1, sizeof(ksz8863_esp_eth_netif_glue_switch_t));
+    if (!esp_netif_switch_glue) {
+        ESP_LOGE(TAG, "create netif glue failed");
+        return NULL;
+    }
+
+    esp_netif_switch_glue->host_eth_driver = config->host_eth_hdl;
+    esp_netif_switch_glue->p1_eth_driver = config->p1_eth_hndl;
+    esp_netif_switch_glue->p2_eth_driver = config->p2_eth_hndl;
+    esp_netif_switch_glue->base.post_attach = ksz8863_esp_eth_switch_post_attach;
+
+    esp_eth_increase_reference(esp_netif_switch_glue->host_eth_driver);
+    esp_eth_increase_reference(esp_netif_switch_glue->p1_eth_driver);
+    esp_eth_increase_reference(esp_netif_switch_glue->p2_eth_driver);
+
+    if (esp_eth_set_glue_instance_handlers(esp_netif_switch_glue) != ESP_OK) {
+        ksz8863_esp_eth_del_netif_glue_switch(esp_netif_switch_glue);
+        return NULL;
+    }
+
+    return esp_netif_switch_glue;
+}
+
+esp_err_t ksz8863_esp_eth_del_netif_glue_switch(ksz8863_esp_eth_netif_glue_handle_t esp_netif_glue)
+{
+    ksz8863_esp_eth_netif_glue_switch_t *esp_netif_switch_glue = (ksz8863_esp_eth_netif_glue_switch_t *)esp_netif_glue;
+
+    esp_eth_clear_glue_instance_handlers(esp_netif_switch_glue);
+
+    esp_eth_decrease_reference(esp_netif_switch_glue->host_eth_driver);
+    esp_eth_decrease_reference(esp_netif_switch_glue->p1_eth_driver);
+    esp_eth_decrease_reference(esp_netif_switch_glue->p2_eth_driver);
+    free(esp_netif_switch_glue);
+    return ESP_OK;
+}
+
+================================================================================
+FILE: src/esp_eth_phy_ksz8863.c
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2019-2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include <string.h>
+#include <stdlib.h>
+#include "esp_log.h"
+#include "esp_check.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "driver/gpio.h"
+#include "esp_rom_gpio.h"
+#include "esp_rom_sys.h"
+
+#include "esp_eth_phy_ksz8863.h"
+#include "ksz8863.h"
+
+static const char *TAG = "ksz8863_phy";
+
+/***************Vendor Specific Register***************/
+
+
+/*************************/
+
+typedef enum {
+    KSZ8863_MAC_MAC_MODE,
+    KSZ8863_PORT_PHY_MODE
+} ksz8863_driver_mode_t;
+
+typedef struct {
+    esp_eth_phy_t parent;
+    esp_eth_mediator_t *eth;
+    int addr;
+    uint32_t reset_timeout_ms;
+    uint32_t autonego_timeout_ms;
+    eth_link_t link_status;
+    ksz8863_driver_mode_t driver_mode;
+    uint8_t port_reg_offset;
+} phy_ksz8863_t;
+
+static esp_err_t ksz8863_update_link_duplex_speed(phy_ksz8863_t *ksz8863)
+{
+    esp_err_t ret = ESP_OK;
+    esp_eth_mediator_t *eth = ksz8863->eth;
+    eth_link_t link;
+    ksz8863_psr0_reg_t pstat0;
+
+    if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
+        // MAC-MAC connection at Port 3 does not have link indication so check if Switch is started instead
+        ksz8863_chipid1_reg_t chipid1;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_CHIPID1_REG_ADDR,
+                                            &(chipid1.val)), err, TAG, "read Start Switch failed");
+        link = chipid1.start_switch ? ETH_LINK_UP : ETH_LINK_DOWN;
+
+    } else {
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PSR0_BASE_ADDR + ksz8863->port_reg_offset,
+                                            &(pstat0.val)), err, TAG, "read Port Status 0 failed");
+        link = pstat0.link_good ? ETH_LINK_UP : ETH_LINK_DOWN;
+    }
+
+    /* check if link status changed */
+    if (ksz8863->link_status != link) {
+        eth_speed_t speed = ETH_SPEED_10M;
+        eth_duplex_t duplex = ETH_DUPLEX_HALF;
+        uint32_t peer_pause_ability = false;
+        /* when link up, read port link status  */
+        if (link == ETH_LINK_UP) {
+            ksz8863_psr1_reg_t pstat1;
+            ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PSR1_BASE_ADDR + ksz8863->port_reg_offset,
+                                                &(pstat1.val)), err, TAG, "read Port Status 1 failed");
+            speed = pstat1.speed;
+            duplex = pstat1.duplex;
+
+            ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_SPEED, (void *)speed), err, TAG, "change speed failed");
+            ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_DUPLEX, (void *)duplex), err, TAG, "change duplex failed");
+
+            if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
+                ksz8863_gcr4_reg_t gcr4;
+                ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_GCR4_ADDR, &(gcr4.val)), err, TAG, "read GCR 4 failed");
+                /* if we're in duplex mode, and switch port (P3) has the flow control ability enabled */
+                if (duplex == ETH_DUPLEX_FULL && gcr4.switch_flow_ctrl_en) {
+                    peer_pause_ability = 1;
+                } else {
+                    peer_pause_ability = 0;
+                }
+            } else {
+                /* if we're in duplex mode, and peer has the flow control ability */
+                if (duplex == ETH_DUPLEX_FULL && pstat0.partner_flow_control) {
+                    peer_pause_ability = 1;
+                } else {
+                    peer_pause_ability = 0;
+                }
+            }
+            ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_PAUSE, (void *)peer_pause_ability), err, TAG, "change pause ability failed");
+        }
+        ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_LINK, (void *)link), err, TAG, "change link failed");
+        ksz8863->link_status = link;
+    }
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_set_mediator(esp_eth_phy_t *phy, esp_eth_mediator_t *eth)
+{
+    esp_err_t ret = ESP_OK;
+    ESP_GOTO_ON_FALSE(eth, ESP_ERR_INVALID_ARG, err, TAG, "can't set mediator to null");
+    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+    ksz8863->eth = eth;
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_get_link(esp_eth_phy_t *phy)
+{
+    esp_err_t ret = ESP_OK;
+    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+    /* Update information about link, speed, duplex */
+    ESP_GOTO_ON_ERROR(ksz8863_update_link_duplex_speed(ksz8863), err, TAG, "update link duplex speed failed");
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_set_link(esp_eth_phy_t *phy, eth_link_t link)
+{
+    esp_err_t ret = ESP_OK;
+    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = ksz8863->eth;
+
+    if (ksz8863->link_status != link) {
+        ksz8863->link_status = link;
+        // link status changed, inmiedately report to upper layers
+        ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_LINK, (void *)ksz8863->link_status), err, TAG, "change link failed");
+    }
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_reset_sw(esp_eth_phy_t *phy)
+{
+    // reset needs to be performed externally since multiple instances of PHY driver exist and so they could reset the chip multiple times
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+static esp_err_t ksz8863_reset_hw(esp_eth_phy_t *phy)
+{
+    // reset needs to be performed externally since multiple instances of PHY driver exist and so they could reset the chip multiple times
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+/**
+ * @note This function is responsible for restarting a new auto-negotiation,
+ *       the result of negotiation won't be reflected to upper layers.
+ *       Instead, the negotiation result is fetched by status link timer, see `ksz8863_get_link()`
+ */
+static esp_err_t ksz8863_autonego_ctrl(esp_eth_phy_t *phy, eth_phy_autoneg_cmd_t cmd, bool *autonego_en_stat)
+{
+    esp_err_t ret = ESP_OK;
+    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = ksz8863->eth;
+
+    // Autonegotiation is not available in MAC-MAC mode
+    if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
+        switch (cmd) {
+        case ESP_ETH_PHY_AUTONEGO_RESTART:
+        /* Fallthrough */
+        case ESP_ETH_PHY_AUTONEGO_EN:
+            return ESP_ERR_NOT_SUPPORTED;
+        case ESP_ETH_PHY_AUTONEGO_DIS:
+        /* Fallthrough */
+        case ESP_ETH_PHY_AUTONEGO_G_STAT:
+            *autonego_en_stat = false;
+            break;
+        default:
+            return ESP_ERR_INVALID_ARG;
+        }
+        return ESP_OK;
+    }
+
+    // Port mode
+    ksz8863_pcr12_reg_t pcr12;
+    ksz8863_pcr13_reg_t pcr13;
+    ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PCR12_BASE_ADDR + ksz8863->port_reg_offset,
+                                        &(pcr12.val)), err, TAG, "read PCR12 failed");
+    ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PCR13_BASE_ADDR + ksz8863->port_reg_offset,
+                                        &(pcr13.val)), err, TAG, "read PCR13 failed");
+
+    switch (cmd) {
+    case ESP_ETH_PHY_AUTONEGO_RESTART:
+        ESP_GOTO_ON_FALSE(pcr12.en_auto_nego, ESP_ERR_INVALID_STATE, err, TAG, "auto negotiation is disabled");
+        /* in case any link status has changed, let's assume we're in link down status */
+        ksz8863->link_status = ETH_LINK_DOWN;
+
+        pcr13.restart_auto_nego = 1; /* Restart Auto Negotiation */
+
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, ksz8863->addr, KSZ8863_PCR13_BASE_ADDR + ksz8863->port_reg_offset,
+                                             pcr13.val), err, TAG, "write PCR13 failed");
+        /* Wait for auto negotiation complete */
+        ksz8863_psr0_reg_t pstat0;
+        uint32_t to = 0;
+        for (to = 0; to < ksz8863->autonego_timeout_ms / 100; to++) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PSR0_BASE_ADDR + ksz8863->port_reg_offset,
+                                                &(pstat0.val)), err, TAG, "read Port Status 0 failed");
+            if (pstat0.auto_nego_done) {
+                break;
+            }
+        }
+        if ((to >= ksz8863->autonego_timeout_ms / 100) && (ksz8863->link_status == ETH_LINK_UP)) {
+            ESP_LOGW(TAG, "auto negotiation timeout");
+        }
+        break;
+    case ESP_ETH_PHY_AUTONEGO_DIS:
+        if (pcr12.en_auto_nego == 1) {
+            pcr12.en_auto_nego = 0;     /* Disable Auto Negotiation */
+            ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, ksz8863->addr, KSZ8863_PCR12_BASE_ADDR + ksz8863->port_reg_offset,
+                                                 pcr12.val), err, TAG, "write PCR12 failed");
+            /* read configuration back */
+            ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PCR12_BASE_ADDR + ksz8863->port_reg_offset,
+                                                &(pcr12.val)), err, TAG, "read PCR12 failed");
+            ESP_GOTO_ON_FALSE(pcr12.en_auto_nego == 0, ESP_FAIL, err, TAG, "disable auto-negotiation failed");
+        }
+        break;
+    case ESP_ETH_PHY_AUTONEGO_EN:
+        if (pcr12.en_auto_nego == 0) {
+            pcr12.en_auto_nego = 1;     /* Enable Auto Negotiation */
+            ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, ksz8863->addr, KSZ8863_PCR12_BASE_ADDR + ksz8863->port_reg_offset,
+                                                 pcr12.val), err, TAG, "write PCR12 failed");
+            /* read configuration back */
+            ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PCR12_BASE_ADDR + ksz8863->port_reg_offset,
+                                                &(pcr12.val)), err, TAG, "read PCR12 failed");
+            ESP_GOTO_ON_FALSE(pcr12.en_auto_nego == 1, ESP_FAIL, err, TAG, "enable auto-negotiation failed");
+        }
+        break;
+    case ESP_ETH_PHY_AUTONEGO_G_STAT:
+        /* do nothing autonego_en_stat is set at the function end */
+        break;
+    default:
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    *autonego_en_stat = pcr12.en_auto_nego;
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_pwrctl(esp_eth_phy_t *phy, bool enable)
+{
+    esp_err_t ret = ESP_OK;
+    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = ksz8863->eth;
+
+    if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
+        return ESP_OK;
+    }
+
+    ksz8863_pcr13_reg_t pcr13;
+    ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PCR13_BASE_ADDR + ksz8863->port_reg_offset, &(pcr13.val)),
+                      err, TAG, "read PCR13 failed");
+    if (!enable) {
+        /* Enable IEEE Power Down Mode */
+        pcr13.power_down = 1;
+    } else {
+        /* Disable IEEE Power Down Mode */
+        pcr13.power_down = 0;
+    }
+    ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, ksz8863->addr, KSZ8863_PCR13_BASE_ADDR + ksz8863->port_reg_offset, pcr13.val),
+                      err, TAG, "write PCR13 failed");
+    if (!enable) {
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PCR13_BASE_ADDR + ksz8863->port_reg_offset, &(pcr13.val)),
+                          err, TAG, "read PCR13 failed");
+        ESP_GOTO_ON_FALSE(pcr13.power_down == 1, ESP_FAIL, err, TAG, "power down failed");
+    } else {
+        /* wait for power up complete */
+        uint32_t to = 0;
+        for (to = 0; to < ksz8863->reset_timeout_ms / 10; to++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PCR13_BASE_ADDR + ksz8863->port_reg_offset, &(pcr13.val)),
+                              err, TAG, "read PCR13 failed");
+            if (pcr13.power_down == 0) {
+                break;
+            }
+        }
+        ESP_GOTO_ON_FALSE(to < ksz8863->reset_timeout_ms / 10, ESP_FAIL, err, TAG, "power up timeout");
+    }
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_set_addr(esp_eth_phy_t *phy, uint32_t addr)
+{
+    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+    ksz8863->addr = addr; // TODO: probably make it not available for KSZ8863
+    return ESP_OK;
+}
+
+static esp_err_t ksz8863_get_addr(esp_eth_phy_t *phy, uint32_t *addr)
+{
+    esp_err_t ret = ESP_OK;
+    ESP_GOTO_ON_FALSE(addr, ESP_ERR_INVALID_ARG, err, TAG, "addr can't be null");
+    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+    *addr = ksz8863->addr;
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_del(esp_eth_phy_t *phy)
+{
+    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+    free(ksz8863);
+
+    return ESP_OK;
+}
+
+static esp_err_t ksz8863_advertise_pause_ability(esp_eth_phy_t *phy, uint32_t ability)
+{
+    esp_err_t ret = ESP_OK;
+    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = ksz8863->eth;
+
+    if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
+        // Set PAUSE function ability at Switch (P3)
+        ksz8863_gcr4_reg_t gcr4;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_GCR4_ADDR, &(gcr4.val)), err, TAG, "read GCR4 failed");
+        if (ability) {
+            gcr4.switch_flow_ctrl_en = 1;
+        } else {
+            gcr4.switch_flow_ctrl_en = 0;
+        }
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, ksz8863->addr, KSZ8863_GCR4_ADDR, gcr4.val), err, TAG, "write GCR4 failed");
+    } else { // Port mode
+        // Advertise PAUSE function ability to peer
+        ksz8863_pcr12_reg_t pcr12;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PCR12_BASE_ADDR + ksz8863->port_reg_offset,
+                                            &(pcr12.val)), err, TAG, "read PCR12 failed");
+        if (ability) {
+            pcr12.advertise_flow_ctrl = 1;
+        } else {
+            pcr12.advertise_flow_ctrl = 0;
+        }
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, ksz8863->addr, KSZ8863_PCR12_BASE_ADDR + ksz8863->port_reg_offset,
+                                             pcr12.val), err, TAG, "write PCR12 failed");
+    }
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_loopback(esp_eth_phy_t *phy, bool enable)
+{
+    esp_err_t ret = ESP_OK;
+    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = ksz8863->eth;
+    if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+    /* Set Loopback function */
+    ksz8863_pcr13_reg_t pcr13;
+    ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PCR13_BASE_ADDR + ksz8863->port_reg_offset,
+                                        &(pcr13.val)), err, TAG, "read PCR13 failed");
+    if (enable) {
+        pcr13.loopback = 1;
+    } else {
+        pcr13.loopback = 0;
+    }
+    ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, ksz8863->addr, KSZ8863_PCR13_BASE_ADDR + ksz8863->port_reg_offset,
+                                         pcr13.val), err, TAG, "write PCR13 failed");
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_set_speed(esp_eth_phy_t *phy, eth_speed_t speed)
+{
+    esp_err_t ret = ESP_OK;
+    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = ksz8863->eth;
+
+    if (ksz8863->link_status == ETH_LINK_UP) {
+        /* Since the link is going to be reconfigured, consider it down for a while */
+        ksz8863->link_status = ETH_LINK_DOWN;
+        /* Indicate to upper stream apps the link is cosidered down */
+        ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_LINK, (void *)ksz8863->link_status), err, TAG, "change link failed");
+    }
+    /* Set speed */
+    if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
+        ksz8863_gcr4_reg_t gcr4;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_GCR4_ADDR, &(gcr4.val)), err, TAG, "read GCR4 failed");
+        if (speed == ETH_SPEED_10M) {
+            gcr4.switch_10base_t = 1;
+        } else {
+            gcr4.switch_10base_t = 0;
+        }
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, ksz8863->addr, KSZ8863_GCR4_ADDR, gcr4.val), err, TAG, "write GCR4 failed");
+    } else {
+        ksz8863_pcr12_reg_t pcr12;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PCR12_BASE_ADDR + ksz8863->port_reg_offset, &(pcr12.val)),
+                          err, TAG, "read PCR12 failed");
+        pcr12.force_100bt = speed;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, ksz8863->addr, KSZ8863_PCR12_BASE_ADDR + ksz8863->port_reg_offset, pcr12.val),
+                          err, TAG, "write PCR12 failed");
+    }
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_set_duplex(esp_eth_phy_t *phy, eth_duplex_t duplex)
+{
+    esp_err_t ret = ESP_OK;
+    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = ksz8863->eth;
+
+    if (ksz8863->link_status == ETH_LINK_UP) {
+        /* Since the link is going to be reconfigured, consider it down for a while */
+        ksz8863->link_status = ETH_LINK_DOWN;
+        /* Indicate to upper stream apps the link is cosidered down */
+        ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_LINK, (void *)ksz8863->link_status), err, TAG, "change link failed");
+    }
+    /* Set duplex mode */
+    if (ksz8863->driver_mode == KSZ8863_MAC_MAC_MODE) {
+        ksz8863_gcr4_reg_t gcr4;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_GCR4_ADDR, &(gcr4.val)), err, TAG, "read GCR4 failed");
+        if (duplex == ETH_DUPLEX_HALF) {
+            gcr4.switch_half_duplex = 1;
+        } else {
+            gcr4.switch_half_duplex = 0;
+        }
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, ksz8863->addr, KSZ8863_GCR4_ADDR, gcr4.val), err, TAG, "write GCR4 failed");
+    } else {
+        ksz8863_pcr12_reg_t pcr12;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_PCR12_BASE_ADDR + ksz8863->port_reg_offset, &(pcr12.val)),
+                          err, TAG, "read PCR12 failed");
+        pcr12.force_full_duplex = duplex;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, ksz8863->addr, KSZ8863_PCR12_BASE_ADDR + ksz8863->port_reg_offset, pcr12.val),
+                          err, TAG, "write PCR12 failed");
+    }
+
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_init(esp_eth_phy_t *phy)
+{
+    esp_err_t ret = ESP_OK;
+    phy_ksz8863_t *ksz8863 = __containerof(phy, phy_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = ksz8863->eth;
+
+    /* Power on Ethernet PHY */
+    ESP_GOTO_ON_ERROR(ksz8863_pwrctl(phy, true), err, TAG, "power control failed");
+    /* Check PHY ID */
+    ksz8863_chipid0_reg_t id0;
+    ksz8863_chipid1_reg_t id1;
+    ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_CHIPID0_REG_ADDR, &(id0.val)), err, TAG, "read ID0 failed");
+    ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, ksz8863->addr, KSZ8863_CHIPID1_REG_ADDR, &(id1.val)), err, TAG, "read ID1 failed");
+    ESP_GOTO_ON_FALSE(id0.family_id == 0x88 && id1.chip_id == 0x03, ESP_FAIL, err, TAG, "wrong chip ID");
+
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_deinit(esp_eth_phy_t *phy)
+{
+    esp_err_t ret = ESP_OK;
+    /* Power off Ethernet PHY */
+    ESP_GOTO_ON_ERROR(ksz8863_pwrctl(phy, false), err, TAG, "power control failed");
+    return ESP_OK;
+err:
+    return ret;
+}
+
+esp_eth_phy_t *esp_eth_phy_new_ksz8863(const eth_phy_config_t *config)
+{
+    esp_eth_phy_t *ret = NULL;
+    ESP_GOTO_ON_FALSE(config, NULL, err, TAG, "can't set phy config to null");
+    phy_ksz8863_t *ksz8863 = calloc(1, sizeof(phy_ksz8863_t));
+    ESP_GOTO_ON_FALSE(ksz8863, NULL, err, TAG, "calloc ksz8863 failed");
+    ksz8863->addr = config->phy_addr;
+    ksz8863->reset_timeout_ms = config->reset_timeout_ms;
+    ksz8863->link_status = ETH_LINK_DOWN;
+    ksz8863->autonego_timeout_ms = config->autonego_timeout_ms;
+    if (config->phy_addr == -1) { // TODO: this is kind of hacky, consider different approach
+        ksz8863->driver_mode = KSZ8863_MAC_MAC_MODE;
+        ksz8863->port_reg_offset = KSZ8863_PORT3_ADDR_OFFSET; // Port 3 is interfaced in MAC-MAC mode
+    } else if (config->phy_addr == 0) {
+        ksz8863->driver_mode = KSZ8863_PORT_PHY_MODE;
+        ksz8863->port_reg_offset = KSZ8863_PORT1_ADDR_OFFSET;
+    } else if (config->phy_addr == 1) {
+        ksz8863->driver_mode = KSZ8863_PORT_PHY_MODE;
+        ksz8863->port_reg_offset = KSZ8863_PORT2_ADDR_OFFSET;
+    } else {
+        ESP_GOTO_ON_FALSE(false, NULL, err, TAG, "invalid phy address");
+    }
+
+    ksz8863->parent.reset = ksz8863_reset_sw;
+    ksz8863->parent.reset_hw = ksz8863_reset_hw;
+    ksz8863->parent.init = ksz8863_init;
+    ksz8863->parent.deinit = ksz8863_deinit;
+    ksz8863->parent.set_mediator = ksz8863_set_mediator;
+    ksz8863->parent.autonego_ctrl = ksz8863_autonego_ctrl;
+    ksz8863->parent.get_link = ksz8863_get_link;
+    ksz8863->parent.set_link = ksz8863_set_link;
+    ksz8863->parent.pwrctl = ksz8863_pwrctl;
+    ksz8863->parent.get_addr = ksz8863_get_addr;
+    ksz8863->parent.set_addr = ksz8863_set_addr;
+    ksz8863->parent.advertise_pause_ability = ksz8863_advertise_pause_ability;
+    ksz8863->parent.loopback = ksz8863_loopback;
+    ksz8863->parent.set_speed = ksz8863_set_speed;
+    ksz8863->parent.set_duplex = ksz8863_set_duplex;
+    ksz8863->parent.del = ksz8863_del;
+
+    return &(ksz8863->parent);
+err:
+    return ret;
+}
+
+================================================================================
+FILE: src/esp_eth_pmac_ksz8863.c
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+// KSZ8863 functions related to Port MAC functionality => hence the name "pmac"
+
+#include <string.h>
+#include <stdlib.h>
+#include <sys/cdefs.h>
+#include <sys/queue.h>
+#include "esp_log.h"
+#include "esp_check.h"
+
+#include "esp_eth_ksz8863.h"
+#include "ksz8863_ctrl_internal.h" // indirect read/write
+#include "ksz8863.h" // registers
+
+#define KSZ8863_GLOBAL_INIT_DONE     (1 << 0)
+
+static const char *TAG = "ksz8863_pmac";
+
+typedef struct {
+    esp_eth_mac_t parent;
+    esp_eth_mediator_t *eth;
+    pmac_ksz8863_mode_t mode;
+    bool flow_ctrl_enabled;
+    int32_t port;
+    uint8_t port_reg_offset;
+    uint32_t status;
+} pmac_ksz8863_t;
+
+
+struct slist_mac_ksz8863_s {
+    pmac_ksz8863_t *mac_ksz8863_info;
+    SLIST_ENTRY(slist_mac_ksz8863_s) next;
+};
+
+static SLIST_HEAD(slisthead, slist_mac_ksz8863_s) s_mac_ksz8863_head;
+
+/**
+ * @brief verify ksz8863 chip ID
+ */
+static esp_err_t ksz8863_verify_id(pmac_ksz8863_t *pmac)
+{
+    esp_err_t ret = ESP_OK;
+    esp_eth_mediator_t *eth = pmac->eth;
+
+    /* Check PHY ID */
+    ksz8863_chipid0_reg_t id0;
+    ksz8863_chipid1_reg_t id1;
+    ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_CHIPID0_REG_ADDR, &(id0.val)), err, TAG, "read ID0 failed");
+    ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_CHIPID1_REG_ADDR, &(id1.val)), err, TAG, "read ID1 failed");
+    ESP_GOTO_ON_FALSE(id0.family_id == 0x88 && id1.chip_id == 0x03, ESP_FAIL, err, TAG, "wrong chip ID");
+    return ESP_OK;
+err:
+    return ret;
+}
+
+/**
+ * @brief
+ */
+static esp_err_t ksz8863_setup_port_defaults(pmac_ksz8863_t *pmac)
+{
+    esp_err_t ret = ESP_OK;
+    esp_eth_mediator_t *eth = pmac->eth;
+
+    if (pmac->mode == KSZ8863_PORT_MODE) {
+        // Filter frames with MAC addresses originating from us (typically broadcast frames "looped" back by other switch)
+        ksz8863_pcr5_reg_t pcr5;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_PCR5_BASE_ADDR + pmac->port_reg_offset,
+                                            &(pcr5.val)), err, TAG, "read Port Control 5 failed");
+        pcr5.filter_maca1_en = 1;
+        pcr5.filter_maca2_en = 1;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_PCR5_BASE_ADDR + pmac->port_reg_offset,
+                                             pcr5.val), err, TAG, "write Port Control 5 failed");
+    }
+
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_setup_global_defaults(pmac_ksz8863_t *pmac)
+{
+    esp_err_t ret = ESP_OK;
+    esp_eth_mediator_t *eth = pmac->eth;
+
+    // Initialize Global registers only once
+    struct slist_mac_ksz8863_s *pmac_instance;
+    bool global_init_done = false;
+    SLIST_FOREACH(pmac_instance, &s_mac_ksz8863_head, next) {
+        if ((pmac_instance->mac_ksz8863_info->status & KSZ8863_GLOBAL_INIT_DONE) == KSZ8863_GLOBAL_INIT_DONE) {
+            global_init_done = true;
+            break;
+        }
+    }
+    if (global_init_done != true) {
+        pmac->status |= KSZ8863_GLOBAL_INIT_DONE;
+        // TODO: test if below is true!! It appears like that (base on KSZ status regs.) but should be tested
+        // Disable Flow control globally to be able to force it locally on port basis
+        ksz8863_gcr1_reg_t gcr1;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_GCR1_ADDR, &(gcr1.val)), err, TAG, "read GC1 failed");
+        gcr1.rx_flow_ctrl_en = 0;
+        gcr1.tx_flow_ctrl_en = 0;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_GCR1_ADDR, gcr1.val), err, TAG, "write GC1 failed");
+
+        // Forward IGMP packets directly to P3 (Host) port
+        ksz8863_gcr3_reg_t gcr3;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_GCR3_ADDR, &(gcr3.val)), err, TAG, "read GC3 failed");
+        gcr3.igmp_snoop_en = 1;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_GCR3_ADDR, gcr3.val), err, TAG, "write GC3 failed");
+
+        if (pmac->mode == KSZ8863_PORT_MODE) {
+            // Enable forwarding of frames with unknown DA but do NOT specify any port to forward (it can be set later by "set_promiscuous").
+            // This ensures that multicast frames are not forwarded directly between P1 and P2 and so these ports act as endpoints. Otherwise,
+            // multicast frames could be looped between P1 and P2 and flood the network if P1 and P2 were connected the same switch
+            // (or in presence of redundant path in used network).
+            ksz8863_gcr12_reg_t gcr12;
+            ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_GCR12_ADDR, &(gcr12.val)), err, TAG, "read GC12 failed");
+            gcr12.unknown_da_to_port_en = 1;
+            gcr12.unknown_da_to_port = 0;
+            ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_GCR12_ADDR, gcr12.val), err, TAG, "write GC12 failed");
+
+            // Enable Tail tagging
+            ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_GCR1_ADDR, &(gcr1.val)), err, TAG, "read GC1 failed");
+            gcr1.tail_tag_en = 1;
+            ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_GCR1_ADDR, gcr1.val), err, TAG, "write GC1 failed");
+
+            // Broadcast needs to be forwared to P3 and so P1/P2 act as endpoints (no traffic exchanged between them directly)
+            ksz8863_sta_mac_table_t stat_mac_table;
+            memset(stat_mac_table.data, 0, sizeof(stat_mac_table));
+            stat_mac_table.fwd_ports = KSZ8863_TO_PORT3;
+            stat_mac_table.entry_val = 1;
+            memset(stat_mac_table.mac_addr, 0xFF, ETH_ADDR_LEN);
+            ksz8863_indirect_write(KSZ8863_STA_MAC_TABLE, 0x0, stat_mac_table.data, sizeof(stat_mac_table));
+        }
+    }
+
+    return ESP_OK;
+err:
+    return ret;
+}
+
+// TODO: investigate if needed (currently seems it no needed, since it is started automaticaly)
+static esp_err_t pmac_ksz8863_start(esp_eth_mac_t *mac)
+{
+    esp_err_t ret = ESP_OK;
+    return ret;
+}
+
+/**
+ * @brief stop ksz8863: disable interrupt and stop receive
+ */
+static esp_err_t pmac_ksz8863_stop(esp_eth_mac_t *mac)
+{
+    esp_err_t ret = ESP_OK;
+    return ret;
+}
+
+static esp_err_t pmac_ksz8863_set_mediator(esp_eth_mac_t *mac, esp_eth_mediator_t *eth)
+{
+    esp_err_t ret = ESP_OK;
+    ESP_GOTO_ON_FALSE(eth, ESP_ERR_INVALID_ARG, err, TAG, "can't set mac's mediator to null");
+    pmac_ksz8863_t *pmac = __containerof(mac, pmac_ksz8863_t, parent);
+    pmac->eth = eth;
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t pmac_ksz8863_set_addr(esp_eth_mac_t *mac, uint8_t *addr)
+{
+    esp_err_t ret = ESP_OK;
+    ESP_GOTO_ON_FALSE(addr, ESP_ERR_INVALID_ARG, err, TAG, "can't set mac addr to null");
+    pmac_ksz8863_t *pmac = __containerof(mac, pmac_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = pmac->eth;
+
+    uint32_t base_reg_addr;
+    if (pmac->port == 0) {
+        base_reg_addr = KSZ8863_MACA1_MSB_ADDR;
+    } else {
+        base_reg_addr = KSZ8863_MACA2_MSB_ADDR;
+    }
+    for (int i = 0; i < ETH_ADDR_LEN; i++) {
+        // MAC MSB is stored at reg. 147/153, hence is written the first
+        eth->phy_reg_write(eth, 0, base_reg_addr - i, addr[i]);
+    }
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t pmac_ksz8863_get_addr(esp_eth_mac_t *mac, uint8_t *addr)
+{
+    esp_err_t ret = ESP_OK;
+    ESP_GOTO_ON_FALSE(addr, ESP_ERR_INVALID_ARG, err, TAG, "can't copy mac addr to null");
+    pmac_ksz8863_t *pmac = __containerof(mac, pmac_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = pmac->eth;
+
+    uint32_t base_reg_addr;
+    if (pmac->port == 0) {
+        base_reg_addr = KSZ8863_MACA1_MSB_ADDR;
+    } else {
+        base_reg_addr = KSZ8863_MACA2_MSB_ADDR;
+    }
+    for (int i = 0; i < ETH_ADDR_LEN; i++) {
+        eth->phy_reg_read(eth, 0, base_reg_addr - i, (uint32_t *)&addr[i]);
+    }
+
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t pmac_ksz8863_set_link(esp_eth_mac_t *mac, eth_link_t link)
+{
+    // Do nothing, KSZ8863 Port 1/2 MAC is started automatically when link is up
+    return ESP_OK;
+}
+
+static esp_err_t pmac_ksz8863_set_speed(esp_eth_mac_t *mac, eth_speed_t speed)
+{
+    // Do nothing, KSZ8863 Port 1/2 MAC speed is set automatically based on its associated PHY settings
+    return ESP_OK;
+}
+
+static esp_err_t pmac_ksz8863_set_duplex(esp_eth_mac_t *mac, eth_duplex_t duplex)
+{
+    // Do nothing, KSZ8863 Port 1/2 MAC duplex is set automatically based on its associated PHY settings
+    return ESP_OK;
+}
+
+static esp_err_t pmac_ksz8863_set_promiscuous(esp_eth_mac_t *mac, bool enable)
+{
+    esp_err_t ret = ESP_OK;
+    pmac_ksz8863_t *pmac = __containerof(mac, pmac_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = pmac->eth;
+
+    ESP_GOTO_ON_FALSE(pmac->mode == KSZ8863_PORT_MODE, ESP_ERR_INVALID_STATE, err, TAG, "promiscuous is available only in Port Mode");
+
+    // Forward frames with unknown DA to Port 3 ("promiscuous" as such is not mentioned in datasheet)
+    ksz8863_gcr12_reg_t gcr12;
+    ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_GCR12_ADDR, &(gcr12.val)), err, TAG, "read GC12 failed");
+    if (enable == true) {
+        gcr12.unknown_da_to_port_en = 1;
+        gcr12.unknown_da_to_port = KSZ8863_TO_PORT3;
+    } else {
+        gcr12.unknown_da_to_port_en = 1;
+        gcr12.unknown_da_to_port = 0;
+    }
+    ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_GCR12_ADDR, gcr12.val), err, TAG, "write GC12 failed");
+
+    ESP_LOGW(TAG, "forwarding frames with unknown DA applies for both P1 and P2 ingress ports"); // TODO: consider better formulation
+err:
+    return ret;
+}
+
+static esp_err_t pmac_ksz8863_enable_flow_ctrl(esp_eth_mac_t *mac, bool enable)
+{
+    pmac_ksz8863_t *pmac = __containerof(mac, pmac_ksz8863_t, parent);
+    pmac->flow_ctrl_enabled = enable;
+    return ESP_OK;
+}
+
+// TODO: it is not possible to enable Pause when autonegotiation is disabled (because PHY does not check for peer's
+// ability). This is probably an issue for other EMAC drivers, investigate how it could be fixed.
+static esp_err_t pmac_ksz8863_set_peer_pause_ability(esp_eth_mac_t *mac, uint32_t ability)
+{
+    esp_err_t ret = ESP_OK;
+    pmac_ksz8863_t *pmac = __containerof(mac, pmac_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = pmac->eth;
+    ksz8863_pcr2_reg_t pcr2;
+
+    if (pmac->port > KSZ8863_PORT_2) {
+        ESP_LOGE(TAG, "flow control configuration is not available for Port 3 at MAC");
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    // When user wants to enable flow control and peer does support the pause function
+    // then configure the MAC layer to enable flow control feature
+    if (pmac->flow_ctrl_enabled && ability) {
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, &(pcr2.val)), err, TAG, "read PCR 2 failed");
+        pcr2.force_flow_ctrl = 1;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, pcr2.val), err, TAG, "write PCR 2 failed");
+        ESP_LOGD(TAG, "flow control forced for the link");
+    } else {
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, &(pcr2.val)), err, TAG, "read PCR 2 failed");
+        pcr2.force_flow_ctrl = 0;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, pcr2.val), err, TAG, "write PCR 2 failed");
+        ESP_LOGD(TAG, "flow control disabled for the link");
+    }
+    /*
+        printf("en %d, ability %d\n", pmac->flow_ctrl_enabled, ability);
+        ksz8863_psr1_reg_t psr1;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_PSR1_BASE_ADDR + pmac->port_reg_offset, &(psr1.val)), err, TAG, "read PSR 1 failed");
+        printf("P%d, rx %d, tx %d\n", pmac->port+1, psr1.rx_flow_ctrl_en, psr1.tx_flow_ctrl_en);
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_PSR1_BASE_ADDR + KSZ8863_PORT3_ADDR_OFFSET, &(psr1.val)), err, TAG, "read PSR 1 failed");
+        printf("P3, rx %d, tx %d\n", psr1.rx_flow_ctrl_en, psr1.tx_flow_ctrl_en);*/
+    return ESP_OK;
+err:
+    return ret;
+}
+
+static esp_err_t pmac_ksz8863_set_mac_tbl(pmac_ksz8863_t *pmac, ksz8863_mac_tbl_info_t *tbls_info)
+{
+    esp_err_t ret = ESP_OK;
+    ESP_GOTO_ON_FALSE(!(pmac->mode == KSZ8863_PORT_MODE && tbls_info->start_entry == 0), ESP_ERR_INVALID_STATE, err, TAG,
+                      "static MAC tbl entry 0 cannot be changed in Multi-port Mode");
+    for (int i = 0; i < tbls_info->etries_num; i++) {
+        ESP_GOTO_ON_ERROR(ksz8863_indirect_write(KSZ8863_STA_MAC_TABLE, tbls_info->start_entry + i, &tbls_info->sta_tbls[i],
+                          sizeof(ksz8863_sta_mac_table_t)), err, TAG, "failed to write MAC table");
+    }
+err:
+    return ret;
+}
+
+static esp_err_t pmac_ksz8863_get_mac_tbl(pmac_ksz8863_t *pmac, ksz8863_indir_access_tbls_t tbl, ksz8863_mac_tbl_info_t *tbls_info)
+{
+    esp_err_t ret = ESP_OK;
+    for (int i = 0; i < tbls_info->etries_num; i++) {
+        ESP_GOTO_ON_ERROR(ksz8863_indirect_read(tbl, tbls_info->start_entry + i,
+                                                tbl == KSZ8863_STA_MAC_TABLE ? (void *)&tbls_info->sta_tbls[i] : (void *)&tbls_info->dyn_tbls[i],
+                                                tbl == KSZ8863_STA_MAC_TABLE ? sizeof(ksz8863_sta_mac_table_t) : sizeof(ksz8863_dyn_mac_table_t)),
+                          err, TAG, "failed to read MAC table");
+    }
+err:
+    return ret;
+}
+
+static esp_err_t pmac_ksz8863_custom_ioctl(esp_eth_mac_t *mac, int cmd, void *data)
+{
+    esp_err_t ret = ESP_OK;
+    pmac_ksz8863_t *pmac = __containerof(mac, pmac_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = pmac->eth;
+    uint8_t last_state;
+    ksz8863_chipid1_reg_t start_sw;
+    ksz8863_gcr0_reg_t gcr0;
+    ksz8863_gcr1_reg_t gcr1;
+    ksz8863_pcr2_reg_t pcr2;
+
+    switch (cmd) {
+    case KSZ8863_ETH_CMD_S_START_SWITCH:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "switch start/stop can't be NULL");
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_CHIPID1_REG_ADDR, &(start_sw.val)), err, TAG, "read Start Switch failed");
+        start_sw.start_switch = *(bool *)data;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_CHIPID1_REG_ADDR, start_sw.val), err, TAG, "write Start Switch failed");
+        break;
+    case KSZ8863_ETH_CMD_G_START_SWITCH:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "no mem to store switch start/stop status");
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_CHIPID1_REG_ADDR, &(start_sw.val)), err, TAG, "read Start Switch failed");
+        *(bool *)data = start_sw.start_switch;
+        break;
+    case KSZ8863_ETH_CMD_S_FLUSH_MAC_DYN:
+        // Learning needs to be disabled prior flush
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, &(pcr2.val)), err, TAG, "read PC2 failed");
+        last_state = pcr2.learn_dis;
+        if (pcr2.learn_dis == 0) {
+            pcr2.learn_dis = 1;
+            ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, pcr2.val), err, TAG, "write PC2 failed");
+        }
+
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_GCR0_ADDR, &(gcr0.val)), err, TAG, "read GC0 failed");
+        gcr0.flush_dyn_mac_tbl = 1;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_GCR0_ADDR, gcr0.val), err, TAG, "write GC0 failed");
+
+        // Configure learning back to original state
+        if (last_state == 0) {
+            ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, &(pcr2.val)), err, TAG, "read PC2 failed");
+            pcr2.learn_dis = last_state;
+            ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, pcr2.val), err, TAG, "write PC2 failed");
+        }
+        break;
+    case KSZ8863_ETH_CMD_S_RX_EN:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "port rx enable can't be NULL");
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, &(pcr2.val)), err, TAG, "read PC2 failed");
+        pcr2.rx_en = *(bool *)data;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, pcr2.val), err, TAG, "write PC2 failed");
+        break;
+    case KSZ8863_ETH_CMD_G_RX_EN:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "no mem to store port rx enable");
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, &(pcr2.val)), err, TAG, "read PC2 failed");
+        *(bool *)data = pcr2.rx_en;
+        break;
+    case KSZ8863_ETH_CMD_S_TX_EN:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "port tx enable can't be NULL");
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, &(pcr2.val)), err, TAG, "read PC2 failed");
+        pcr2.tx_en = *(bool *)data;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, pcr2.val), err, TAG, "write PC2 failed");
+        break;
+    case KSZ8863_ETH_CMD_G_TX_EN:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "no mem to store port tx enable");
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, &(pcr2.val)), err, TAG, "read PC2 failed");
+        *(bool *)data = pcr2.tx_en;
+        break;
+    case KSZ8863_ETH_CMD_S_LEARN_DIS:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "learning disable can't be NULL");
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, &(pcr2.val)), err, TAG, "read PC2 failed");
+        pcr2.learn_dis = *(bool *)data;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, pcr2.val), err, TAG, "write PC2 failed");
+        break;
+    case KSZ8863_ETH_CMD_G_LEARN_DIS:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "no mem to store port learning disable");
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_PCR2_BASE_ADDR + pmac->port_reg_offset, &(pcr2.val)), err, TAG, "read PC2 failed");
+        *(bool *)data = pcr2.learn_dis;
+        break;
+    case KSZ8863_ETH_CMD_S_MAC_STA_TBL:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "MAC tbl info can't be NULL");
+        ESP_GOTO_ON_ERROR(pmac_ksz8863_set_mac_tbl(pmac, (ksz8863_mac_tbl_info_t *)data), err, TAG, "static MAC table write failed");
+        break;
+    case KSZ8863_ETH_CMD_G_MAC_STA_TBL:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "no mem to store static MAC table");
+        ESP_GOTO_ON_ERROR(pmac_ksz8863_get_mac_tbl(pmac, KSZ8863_STA_MAC_TABLE, (ksz8863_mac_tbl_info_t *)data),
+                          err, TAG, "static MAC table read failed");
+        break;
+    case KSZ8863_ETH_CMD_G_MAC_DYN_TBL:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "no mem to store dynamic MAC table");
+        ESP_GOTO_ON_ERROR(pmac_ksz8863_get_mac_tbl(pmac, KSZ8863_DYN_MAC_TABLE, (ksz8863_mac_tbl_info_t *)data),
+                          err, TAG, "dynamic MAC table read failed");
+        break;
+    case KSZ8863_ETH_CMD_S_TAIL_TAG:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "can't set tail tag to null");
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_GCR1_ADDR, &(gcr1.val)), err, TAG, "read GC1 failed");
+        gcr1.tail_tag_en = *(bool *)data;
+        ESP_GOTO_ON_ERROR(eth->phy_reg_write(eth, 0, KSZ8863_GCR1_ADDR, gcr1.val), err, TAG, "write GC1 failed");
+        break;
+    case KSZ8863_ETH_CMD_G_TAIL_TAG:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "no mem to store tail tag status");
+        ESP_GOTO_ON_ERROR(eth->phy_reg_read(eth, 0, KSZ8863_GCR1_ADDR, &(gcr1.val)), err, TAG, "read GC1 failed");
+        *(bool *)data = gcr1.tail_tag_en;
+        break;
+    case KSZ8863_ETH_CMD_G_PORT_NUM:
+        ESP_GOTO_ON_FALSE(data, ESP_ERR_INVALID_ARG, err, TAG, "no mem to store port number");
+        *(int32_t *)data = pmac->port;
+        break;
+    default:
+        ret = ESP_ERR_INVALID_ARG;
+        break;
+    }
+err:
+    return ret;
+}
+
+static esp_err_t pmac_ksz8863_transmit(esp_eth_mac_t *mac, uint8_t *buf, uint32_t length)
+{
+    esp_err_t ret = ESP_OK;
+    pmac_ksz8863_t *pmac = __containerof(mac, pmac_ksz8863_t, parent);
+
+    // ESP32 Ethernet Interface (host) is used to access KSZ8863
+    ret = ksz8863_eth_transmit_via_host(buf, length, pmac->port + 1);
+    return ret;
+}
+
+static esp_err_t pmac_ksz8863_receive(esp_eth_mac_t *mac, uint8_t *buf, uint32_t *length)
+{
+    esp_err_t ret = ESP_OK;
+    //pmac_ksz8863_t *pmac = __containerof(mac, pmac_ksz8863_t, parent);
+    return ret;
+}
+
+static esp_err_t pmac_ksz8863_init(esp_eth_mac_t *mac)
+{
+    esp_err_t ret = ESP_OK;
+    pmac_ksz8863_t *pmac = __containerof(mac, pmac_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = pmac->eth;
+
+    ESP_GOTO_ON_ERROR(eth->on_state_changed(eth, ETH_STATE_LLINIT, NULL), err, TAG, "lowlevel init failed");
+    /* verify chip id */
+    ESP_GOTO_ON_ERROR(ksz8863_verify_id(pmac), err, TAG, "vefiry chip ID failed");
+    /* default setup of internal registers */
+    ESP_GOTO_ON_ERROR(ksz8863_setup_port_defaults(pmac), err, TAG, "ksz8863 default port specific setup failed");
+    ESP_GOTO_ON_ERROR(ksz8863_setup_global_defaults(pmac), err, TAG, "ksz8863 default global setup failed");
+
+    return ESP_OK;
+err:
+    eth->on_state_changed(eth, ETH_STATE_DEINIT, NULL);
+    return ret;
+}
+
+static esp_err_t pmac_ksz8863_deinit(esp_eth_mac_t *mac)
+{
+    pmac_ksz8863_t *pmac = __containerof(mac, pmac_ksz8863_t, parent);
+    esp_eth_mediator_t *eth = pmac->eth;
+    mac->stop(mac);
+    // TODO
+    eth->on_state_changed(eth, ETH_STATE_DEINIT, NULL);
+    return ESP_OK;
+}
+
+static esp_err_t pmac_ksz8863_del(esp_eth_mac_t *mac)
+{
+    pmac_ksz8863_t *pmac = __containerof(mac, pmac_ksz8863_t, parent);
+    free(pmac);
+
+    struct slist_mac_ksz8863_s *pmac_instance;
+    SLIST_FOREACH(pmac_instance, &s_mac_ksz8863_head, next) {
+        if (pmac_instance->mac_ksz8863_info == pmac) {
+            SLIST_REMOVE(&s_mac_ksz8863_head, pmac_instance, slist_mac_ksz8863_s, next);
+            free(pmac_instance);
+        }
+    }
+    return ESP_OK;
+}
+
+esp_eth_mac_t *esp_eth_mac_new_ksz8863(const ksz8863_eth_mac_config_t *ksz8863_config, const eth_mac_config_t *config)
+{
+    esp_eth_mac_t *ret = NULL;
+    pmac_ksz8863_t *pmac = NULL;
+    ESP_GOTO_ON_FALSE(ksz8863_config, NULL, err, TAG, "can't set ksz8863 specific config to null");
+    ESP_GOTO_ON_FALSE(config, NULL, err, TAG, "can't set mac config to null");
+    pmac = calloc(1, sizeof(pmac_ksz8863_t));
+    ESP_GOTO_ON_FALSE(pmac, NULL, err, TAG, "calloc pmac failed");
+
+    /* bind methods and attributes */
+    pmac->parent.set_mediator = pmac_ksz8863_set_mediator;
+    pmac->parent.init = pmac_ksz8863_init;
+    pmac->parent.deinit = pmac_ksz8863_deinit;
+    pmac->parent.start = pmac_ksz8863_start;
+    pmac->parent.stop = pmac_ksz8863_stop;
+    pmac->parent.del = pmac_ksz8863_del;
+    pmac->parent.write_phy_reg = NULL;
+    pmac->parent.read_phy_reg = NULL;
+    pmac->parent.set_addr = pmac_ksz8863_set_addr;
+    pmac->parent.get_addr = pmac_ksz8863_get_addr;
+    pmac->parent.set_speed = pmac_ksz8863_set_speed;
+    pmac->parent.set_duplex = pmac_ksz8863_set_duplex;
+    pmac->parent.set_link = pmac_ksz8863_set_link;
+    pmac->parent.set_promiscuous = pmac_ksz8863_set_promiscuous;
+    pmac->parent.set_peer_pause_ability = pmac_ksz8863_set_peer_pause_ability;
+    pmac->parent.enable_flow_ctrl = pmac_ksz8863_enable_flow_ctrl;
+    pmac->parent.custom_ioctl = pmac_ksz8863_custom_ioctl;
+    pmac->parent.transmit = pmac_ksz8863_transmit;
+    pmac->parent.receive = pmac_ksz8863_receive;
+
+    pmac->port = ksz8863_config->port_num;
+    pmac->mode = ksz8863_config->pmac_mode;
+
+    if (pmac->port == KSZ8863_PORT_1) {
+        pmac->port_reg_offset = KSZ8863_PORT1_ADDR_OFFSET;
+    } else if (pmac->port == KSZ8863_PORT_2) {
+        pmac->port_reg_offset = KSZ8863_PORT2_ADDR_OFFSET;
+    }
+
+    struct slist_mac_ksz8863_s *pmac_instance = calloc(1, sizeof(struct slist_mac_ksz8863_s));
+    ESP_GOTO_ON_FALSE(pmac_instance, NULL, err, TAG, "calloc pmac_instance failed");
+    pmac_instance->mac_ksz8863_info = pmac;
+    SLIST_INSERT_HEAD(&s_mac_ksz8863_head, pmac_instance, next);
+
+    return &(pmac->parent);
+err:
+    if (pmac) {
+        free(pmac);
+    }
+    return ret;
+}
+
+================================================================================
+FILE: src/ksz8863_ctrl.c
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include <stdio.h>
+#include "string.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+
+#include "esp_log.h"
+#include "esp_check.h"
+
+#include "ksz8863_ctrl_internal.h"
+#include "ksz8863.h" // registers
+
+#define KSZ8863_I2C_TIMEOUT_MS 500
+#define KSZ8863_I2C_LOCK_TIMEOUT_MS (KSZ8863_I2C_TIMEOUT_MS + 50)
+#define KSZ8863_SPI_LOCK_TIMEOUT_MS 500
+
+typedef struct {
+    ksz8863_intf_mode_t mode;
+    SemaphoreHandle_t bus_lock;
+    esp_err_t (*ksz8863_reg_read)(uint8_t reg_addr, uint8_t *data, size_t len);
+    esp_err_t (*ksz8863_reg_write)(uint8_t reg_addr, uint8_t *data, size_t len);
+    union {
+        spi_device_handle_t spi_handle;
+        i2c_master_dev_handle_t i2c_handle;
+    };
+} ksz8863_ctrl_intf_t;
+
+static ksz8863_ctrl_intf_t *s_ksz8863_ctrl_intf = NULL;
+
+static const char *TAG = "ksz8863_ctrl_intf";
+
+static inline bool bus_lock(uint32_t lock_timeout_ms)
+{
+    return xSemaphoreTake(s_ksz8863_ctrl_intf->bus_lock, pdMS_TO_TICKS(lock_timeout_ms)) == pdTRUE;
+}
+
+static inline bool bus_unlock(void)
+{
+    return xSemaphoreGive(s_ksz8863_ctrl_intf->bus_lock) == pdTRUE;
+}
+
+static esp_err_t ksz8863_i2c_write(uint8_t reg_addr, uint8_t *data, size_t len)
+{
+    esp_err_t ret = ESP_OK;
+    uint8_t *reg_addr_and_data = malloc(len + 1);
+    // Create a packet containing the register and data to be transmitted
+    reg_addr_and_data[0] = reg_addr;
+    memcpy(reg_addr_and_data + 1, data, len);
+    // When performing a soft reset, the KSZ8863 doesn't produce an ACK. Print a warning that the error is expected and ignore it.
+    if (reg_addr == KSZ8863_RESET_ADDR) {
+        ESP_LOGW(TAG, "The following I2C error can be ignored. It is thrown by the I2C driver because KSZ8863 does not produce ACK when performing soft reset. It is expected behaviour and requires no actions on your side.");
+        i2c_master_transmit(s_ksz8863_ctrl_intf->i2c_handle, reg_addr_and_data, len + 1, KSZ8863_I2C_TIMEOUT_MS);
+    } else {
+        ESP_GOTO_ON_ERROR(i2c_master_transmit(s_ksz8863_ctrl_intf->i2c_handle, reg_addr_and_data, len + 1, KSZ8863_I2C_TIMEOUT_MS), err, TAG, "Error during i2c write operation");
+    }
+err:
+    free(reg_addr_and_data);
+    return ret;
+}
+
+static esp_err_t ksz8863_i2c_read(uint8_t reg_addr, uint8_t *data, size_t len)
+{
+    esp_err_t ret = ESP_OK;
+    ESP_GOTO_ON_ERROR(i2c_master_transmit_receive(s_ksz8863_ctrl_intf->i2c_handle, &reg_addr, 1, data, len, KSZ8863_I2C_TIMEOUT_MS), err, TAG, "Error during i2c read operation");
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_spi_write(uint8_t reg_addr, uint8_t *data, size_t len)
+{
+    esp_err_t ret = ESP_OK;
+
+    spi_transaction_t trans = {
+        .cmd = KSZ8863_SPI_WRITE_CMD,
+        .addr = reg_addr,
+        .length = 8 * len,
+        .tx_buffer = data
+    };
+    ESP_GOTO_ON_FALSE(bus_lock(KSZ8863_SPI_LOCK_TIMEOUT_MS), ESP_ERR_TIMEOUT, err, TAG, "SPI bus lock timeout");
+    ESP_GOTO_ON_ERROR(spi_device_polling_transmit(s_ksz8863_ctrl_intf->spi_handle, &trans), err_release, TAG, "SPI transmit fail");
+err_release:
+    bus_unlock();
+err:
+    return ret;
+}
+
+static esp_err_t ksz8863_spi_read(uint8_t reg_addr, uint8_t *data, size_t len)
+{
+    esp_err_t ret = ESP_OK;
+
+    spi_transaction_t trans = {
+        .flags = len <= 4 ? SPI_TRANS_USE_RXDATA : 0, // use direct reads for registers to prevent overwrites by 4-byte boundary writes
+        .cmd = KSZ8863_SPI_READ_CMD,
+        .addr = reg_addr,
+        .length = 8 * len,
+        .rx_buffer = data
+    };
+    ESP_GOTO_ON_FALSE(bus_lock(KSZ8863_SPI_LOCK_TIMEOUT_MS), ESP_ERR_TIMEOUT, err, TAG, "SPI bus lock timeout");
+    ESP_GOTO_ON_ERROR(spi_device_polling_transmit(s_ksz8863_ctrl_intf->spi_handle, &trans), err_release, TAG, "SPI transmit fail");
+    bus_unlock();
+
+    if ((trans.flags & SPI_TRANS_USE_RXDATA) && len <= 4) {
+        memcpy(data, trans.rx_data, len);  // copy register values to output
+    }
+err:
+    return ret;
+err_release:
+    bus_unlock();
+    return ret;
+}
+
+esp_err_t ksz8863_phy_reg_write(esp_eth_handle_t eth_handle, uint32_t phy_addr, uint32_t phy_reg, uint32_t reg_value)
+{
+    return s_ksz8863_ctrl_intf->ksz8863_reg_write(phy_reg, (uint8_t *)&reg_value, 1);
+}
+
+esp_err_t ksz8863_phy_reg_read(esp_eth_handle_t eth_handle, uint32_t phy_addr, uint32_t phy_reg, uint32_t *reg_value)
+{
+    return s_ksz8863_ctrl_intf->ksz8863_reg_read(phy_reg, (uint8_t *)reg_value, 1);
+}
+
+static void ksz8863_swap_to_mac_tbl(uint8_t *swap_data, void *mac_table_out, bool static_tbl)
+{
+    size_t tbl_size;
+    uint8_t *mac_tbl_data_p;
+    uint8_t *mac_tbl_addr_p;
+
+    if (static_tbl) {
+        ksz8863_sta_mac_table_t *mac_table = (ksz8863_sta_mac_table_t *) mac_table_out;
+        tbl_size = sizeof(ksz8863_sta_mac_table_t);
+        mac_tbl_data_p = mac_table->data;
+        mac_tbl_addr_p = mac_table->mac_addr;
+    } else {
+        ksz8863_dyn_mac_table_t *mac_table = (ksz8863_dyn_mac_table_t *) mac_table_out;
+        tbl_size = sizeof(ksz8863_dyn_mac_table_t);
+        mac_tbl_data_p = mac_table->data;
+        mac_tbl_addr_p = mac_table->mac_addr;
+    }
+    // MAC address byte order does not need to be swapped, just store it at correct byte position
+    memcpy(mac_tbl_addr_p, &swap_data[tbl_size - ETH_ADDR_LEN], ETH_ADDR_LEN);
+    for (int i = ETH_ADDR_LEN; i < tbl_size; i++) {
+        mac_tbl_data_p[i] = swap_data[tbl_size - 1 - i];
+    }
+}
+
+static void ksz8863_swap_from_mac_tbl(void *mac_table_in, uint8_t *swap_data, bool static_tbl)
+{
+    size_t tbl_size;
+    uint8_t *mac_tbl_data_p;
+    uint8_t *mac_tbl_addr_p;
+
+    if (static_tbl) {
+        ksz8863_sta_mac_table_t *mac_table = (ksz8863_sta_mac_table_t *) mac_table_in;
+        tbl_size = sizeof(ksz8863_sta_mac_table_t);
+        mac_tbl_data_p = mac_table->data;
+        mac_tbl_addr_p = mac_table->mac_addr;
+    } else {
+        ksz8863_dyn_mac_table_t *mac_table = (ksz8863_dyn_mac_table_t *) mac_table_in;
+        tbl_size = sizeof(ksz8863_dyn_mac_table_t);
+        mac_tbl_data_p = mac_table->data;
+        mac_tbl_addr_p = mac_table->mac_addr;
+    }
+    // MAC address byte order does not need to be swapped, just store it at correct byte position
+    memcpy(&swap_data[tbl_size - ETH_ADDR_LEN], mac_tbl_addr_p, ETH_ADDR_LEN);
+    for (int i = ETH_ADDR_LEN; i < tbl_size; i++) {
+        swap_data[tbl_size - 1 - i] = mac_tbl_data_p[i];
+    }
+}
+
+esp_err_t ksz8863_indirect_read(ksz8863_indir_access_tbls_t tbl, uint8_t ind_addr, void *data, size_t len)
+{
+    if (!(s_ksz8863_ctrl_intf->mode == KSZ8863_I2C_MODE || s_ksz8863_ctrl_intf->mode == KSZ8863_SPI_MODE)) {
+        ESP_LOGD(TAG, "Indirect read is accessible only in I2C or SPI mode");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (len > KSZ8863_INDIR_DATA_MAX_SIZE) {
+        ESP_LOGD(TAG, "maximally %d bytes can be indirectly accessed at a time", KSZ8863_INDIR_DATA_MAX_SIZE);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    ksz8863_iacr0_1_reg_t req_hdr;
+    req_hdr.read_write = KSZ8863_INDIR_ACCESS_READ;
+    req_hdr.table_sel = tbl;
+    req_hdr.addr = ind_addr;
+
+    // Indirect Access header is stored in opposite order in KSZ
+    uint16_t swap_hdr = __builtin_bswap16(req_hdr.val); // TODO: this maybe too GCC specific
+    s_ksz8863_ctrl_intf->ksz8863_reg_write(KSZ8863_IACR0_ADDR, (uint8_t *)&swap_hdr, sizeof(req_hdr));
+
+    // Indirect Access data is stored in opposite order in KSZ
+    uint8_t read_data[KSZ8863_INDIR_DATA_MAX_SIZE];
+    s_ksz8863_ctrl_intf->ksz8863_reg_read(KSZ8863_IDR0_ADDR - len + 1, read_data, len);
+    if (tbl == KSZ8863_STA_MAC_TABLE) {
+        ksz8863_swap_to_mac_tbl(read_data, data, true);
+    } else if (tbl == KSZ8863_DYN_MAC_TABLE) {
+        ksz8863_swap_to_mac_tbl(read_data, data, false);
+    }
+
+    return ESP_OK;
+}
+
+esp_err_t ksz8863_indirect_write(ksz8863_indir_access_tbls_t tbl, uint8_t ind_addr, void *data, size_t len)
+{
+    if (!(s_ksz8863_ctrl_intf->mode == KSZ8863_I2C_MODE || s_ksz8863_ctrl_intf->mode == KSZ8863_SPI_MODE)) {
+        ESP_LOGD(TAG, "Indirect write is accessible only in I2C or SPI mode");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    if (len > KSZ8863_INDIR_DATA_MAX_SIZE) {
+        ESP_LOGD(TAG, "maximal %d bytes can be indirectly accessed at a time", KSZ8863_INDIR_DATA_MAX_SIZE);
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    ksz8863_iacr0_1_reg_t req_hdr;
+    req_hdr.read_write = KSZ8863_INDIR_ACCESS_WRITE;
+    req_hdr.table_sel = tbl;
+    req_hdr.addr = ind_addr;
+
+    // Indirect Access data is stored in opposite order in KSZ
+    uint16_t swap_hdr = __builtin_bswap16(req_hdr.val);
+    uint8_t swap_data[KSZ8863_INDIR_DATA_MAX_SIZE];
+    if (tbl == KSZ8863_STA_MAC_TABLE) {
+        ksz8863_swap_from_mac_tbl(data, swap_data, true);
+    } else if (tbl == KSZ8863_DYN_MAC_TABLE) {
+        ksz8863_swap_from_mac_tbl(data, swap_data, false);
+    }
+
+    s_ksz8863_ctrl_intf->ksz8863_reg_write(KSZ8863_IDR0_ADDR - len + 1, swap_data, len);
+    s_ksz8863_ctrl_intf->ksz8863_reg_write(KSZ8863_IACR0_ADDR, (uint8_t *)&swap_hdr, sizeof(req_hdr));
+
+    return ESP_OK;
+}
+
+esp_err_t ksz8863_ctrl_intf_init(ksz8863_ctrl_intf_config_t *config)
+{
+    esp_err_t ret = ESP_OK;
+
+    if (s_ksz8863_ctrl_intf != NULL) {
+        ESP_LOGW(TAG, "Control Interface has been already initialized");
+        return ESP_ERR_INVALID_STATE;
+    }
+    s_ksz8863_ctrl_intf = calloc(1, sizeof(ksz8863_ctrl_intf_t));
+    ESP_RETURN_ON_FALSE(s_ksz8863_ctrl_intf, ESP_ERR_NO_MEM, TAG, "no memory");
+
+
+    s_ksz8863_ctrl_intf->mode = config->host_mode;
+
+    switch (config->host_mode) {
+    case KSZ8863_I2C_MODE:
+        i2c_device_config_t dev_cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = config->i2c_dev_config->dev_addr >> 1,
+                    .scl_speed_hz = config->i2c_dev_config->scl_speed_hz,
+        };
+        ESP_GOTO_ON_ERROR(i2c_master_bus_add_device(config->i2c_dev_config->bus_handle, &dev_cfg, &s_ksz8863_ctrl_intf->i2c_handle), err, TAG, "Error when trying to add the I2C device");
+
+        s_ksz8863_ctrl_intf->ksz8863_reg_read = ksz8863_i2c_read;
+        s_ksz8863_ctrl_intf->ksz8863_reg_write = ksz8863_i2c_write;
+        break;
+    case KSZ8863_SPI_MODE:;
+        ESP_GOTO_ON_FALSE(s_ksz8863_ctrl_intf->bus_lock = xSemaphoreCreateMutex(), ESP_ERR_NO_MEM, err, TAG, "mutex creation failed");
+
+        spi_device_interface_config_t devcfg = {
+            .command_bits = 8,
+            .address_bits = 8,
+            .mode = 0,
+            .clock_speed_hz = config->spi_dev_config->clock_speed_hz,
+            .spics_io_num = config->spi_dev_config->spics_io_num,
+            .queue_size = 20
+        };
+        ESP_ERROR_CHECK(spi_bus_add_device(config->spi_dev_config->host_id, &devcfg, &s_ksz8863_ctrl_intf->spi_handle));
+
+        s_ksz8863_ctrl_intf->ksz8863_reg_read = ksz8863_spi_read;
+        s_ksz8863_ctrl_intf->ksz8863_reg_write = ksz8863_spi_write;
+    default:
+        break;
+    }
+    return ESP_OK;
+err:
+    free(s_ksz8863_ctrl_intf);
+    return ret;
+}
+
+esp_err_t ksz8863_ctrl_intf_deinit(void)
+{
+    if (s_ksz8863_ctrl_intf != NULL) {
+        switch (s_ksz8863_ctrl_intf->mode) {
+        case KSZ8863_I2C_MODE:
+            i2c_master_bus_rm_device(s_ksz8863_ctrl_intf->i2c_handle);
+            break;
+        case KSZ8863_SPI_MODE:
+            vSemaphoreDelete(s_ksz8863_ctrl_intf->bus_lock);
+            spi_bus_remove_device(s_ksz8863_ctrl_intf->spi_handle);
+        default:
+            break;
+        }
+
+        free(s_ksz8863_ctrl_intf);
+        s_ksz8863_ctrl_intf = NULL;
+    }
+    return ESP_OK;
+}
+
+================================================================================
+FILE: src/ksz8863_ctrl_internal.h
+================================================================================
+
+/*
+ * SPDX-FileCopyrightText: 2022 Espressif Systems (Shanghai) CO LTD
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#pragma once
+
+#include "ksz8863_ctrl.h"
+#include "ksz8863.h" //for ksz8863_indir_access_tbls_t
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define KSZ8863_SPI_WRITE_CMD (0x02)
+#define KSZ8863_SPI_READ_CMD  (0x03)
+
+esp_err_t ksz8863_indirect_read(ksz8863_indir_access_tbls_t tbl, uint8_t ind_addr, void *data, size_t len);
+esp_err_t ksz8863_indirect_write(ksz8863_indir_access_tbls_t tbl, uint8_t ind_addr, void *data, size_t len);
+
+#ifdef __cplusplus
+}
+#endif
+
+================================================================================
+END OF CONCATENATION
+================================================================================
