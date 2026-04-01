@@ -322,8 +322,8 @@ esp_err_t ksz8863_diag_print_port_summary(int port_num)
                      status.partner_flow_control,
                      status.partner_100bt_full, status.partner_100bt_half,
                      status.partner_10bt_full, status.partner_10bt_half);
-            if (status.polarity_reversed) {
-                ESP_LOGW(TAG, "Polarity REVERSED (10BT only)");
+            if (status.link_good && !status.speed_100 && status.polarity_reversed) {
+                ESP_LOGW(TAG, "Polarity REVERSED");
             }
             if (status.far_end_fault && port_num == 0) {
                 ESP_LOGW(TAG, "Far-end fault detected!");
@@ -371,14 +371,14 @@ esp_err_t ksz8863_diag_print_port_summary(int port_num)
                  mib.rx_pause_pkts, mib.tx_pause_pkts);
     }
 
-    /* Drop counters (cumulative, not read-clear) */
+    /* Drop counters (cumulative since last reset, not read-clear) */
     ksz8863_port_drop_counters_t drops;
     if (ksz8863_diag_read_drop_counters(port_num, &drops) == ESP_OK) {
-        ESP_LOGI(TAG, "--- Drops (cumulative) ---");
+        ESP_LOGI(TAG, "--- Drops (cumulative since reset) ---");
         ESP_LOGI(TAG, "TX dropped: %"PRIu16", RX dropped: %"PRIu16,
                  drops.tx_drop_packets, drops.rx_drop_packets);
-        if (drops.tx_drop_packets > 0 || drops.rx_drop_packets > 0) {
-            ESP_LOGW(TAG, "Non-zero drop counters indicate resource exhaustion!");
+        if (drops.tx_drop_packets > 500 || drops.rx_drop_packets > 500) {
+            ESP_LOGW(TAG, "High drop count — possible sustained resource exhaustion");
         }
     }
 
